@@ -79,6 +79,14 @@ def _label(value):
     return ''
 
 
+def _first_text(values):
+    for value in values:
+        text = _text(value)
+        if text:
+            return text
+    return ''
+
+
 def _text(value):
     if isinstance(value, str):
         return value.strip()
@@ -87,20 +95,10 @@ def _text(value):
     if isinstance(value, dict):
         if '@value' in value:
             return _text(value['@value'])
-        for language in ('en', '@none'):
-            if language in value:
-                text = _text(value[language])
-                if text:
-                    return text
-        for part in value.values():
-            text = _text(part)
-            if text:
-                return text
+        preferred = _first_text(value[key] for key in ('en', '@none') if key in value)
+        return preferred or _first_text(value.values())
     if isinstance(value, (list, tuple)):
-        for part in value:
-            text = _text(part)
-            if text:
-                return text
+        return _first_text(value)
     return ''
 
 
@@ -266,6 +264,24 @@ def _item_evidence(raw_item_id, items_by_id):
     return item
 
 
+def _add_access_mapping_entry(entry, by_id, by_name):
+    if not isinstance(entry, dict):
+        raise ValueError('each access mapping term must be an object')
+    access = str(entry.get('access', '')).strip().lower()
+    if access not in {'public', 'restricted'}:
+        raise ValueError('access mapping term values must be public or restricted')
+    term_id = str(entry.get('id', '')).strip()
+    name = str(entry.get('name', '')).strip().casefold()
+    if not term_id and not name:
+        raise ValueError('each access mapping term needs an id or name')
+    for key, lookup in ((term_id, by_id), (name, by_name)):
+        if not key:
+            continue
+        if key in lookup and lookup[key] != access:
+            raise ValueError(f'conflicting access mapping for term {key}')
+        lookup[key] = access
+
+
 def _prepare_access_mapping(mapping):
     if not isinstance(mapping, dict) or mapping.get('schema_version') != 1:
         raise ValueError('access mapping must be a schema-version 1 JSON object')
@@ -278,20 +294,7 @@ def _prepare_access_mapping(mapping):
 
     by_id, by_name = {}, {}
     for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError('each access mapping term must be an object')
-        access = str(entry.get('access', '')).strip().lower()
-        if access not in {'public', 'restricted'}:
-            raise ValueError('access mapping term values must be public or restricted')
-        term_id = str(entry.get('id', '')).strip()
-        name = str(entry.get('name', '')).strip().casefold()
-        if not term_id and not name:
-            raise ValueError('each access mapping term needs an id or name')
-        for key, lookup in ((term_id, by_id), (name, by_name)):
-            if key:
-                if key in lookup and lookup[key] != access:
-                    raise ValueError(f'conflicting access mapping for term {key}')
-                lookup[key] = access
+        _add_access_mapping_entry(entry, by_id, by_name)
     return {'published_without_terms': no_terms, 'by_id': by_id, 'by_name': by_name}
 
 
@@ -421,6 +424,253 @@ def _report(pages, sample_size, dates_unparsed=()):
     }
 
 
+def _read_compass_manifests(directory):
+    manifests = {}
+    if not directory:
+        return manifests
+    from .manifests import read_manifest_index
+
+    for entry in read_manifest_index(directory):
+        manifest = json.loads((Path(directory) / entry['filename']).read_bytes())
+        canvases = _manifest_canvases(manifest)
+        if not canvases or any(not canvas['id'] for canvas in canvases):
+            raise ValueError(f'Compass manifest has missing canvas identifiers: {entry["filename"]}')
+        manifests[entry['item_id']] = {
+            'url': entry['manifest_url'],
+            'manifest': manifest,
+            'canvases': canvases,
+        }
+    return manifests
+
+
+def _inventory_context(
+    evidence,
+    manifest_directory,
+    compass_manifest_directory,
+    source_bucket,
+    access_mapping,
+    manifest_metadata_labels,
+):
+    prepared_access = _prepare_access_mapping(access_mapping)
+    prepared_metadata_labels = _prepare_manifest_metadata_labels(manifest_metadata_labels)
+    items_by_id, evidence_pages, evidence_pages_by_id = _evidence_maps(evidence)
+    manifests, manifests_by_sha256 = _read_manifests(manifest_directory)
+    return {
+        'items_by_id': items_by_id,
+        'evidence_pages': evidence_pages,
+        'evidence_pages_by_id': evidence_pages_by_id,
+        'manifests': manifests,
+        'manifests_by_sha256': manifests_by_sha256,
+        'compass_manifests': _read_compass_manifests(compass_manifest_directory),
+        'source_bucket': source_bucket,
+        'prepared_access': prepared_access,
+        'prepared_metadata_labels': prepared_metadata_labels,
+    }
+
+
+def _validate_inventory_row(row, context, seen_file_associations, seen_pages):
+    if not isinstance(row, dict) or row.get('schema_version') != 1:
+        raise ValueError('export row has an unsupported schema version')
+    for field in ('file_id', 'page_id', 'item_id'):
+        if row.get(field) is None or str(row[field]) == '':
+            raise ValueError(f'export row is missing {field}')
+    file_id = str(row['file_id'])
+    association = (file_id, str(row['page_id']), str(row['item_id']))
+    if association in seen_file_associations:
+        raise ValueError(f'duplicate exported file/page association: {association}')
+    seen_file_associations.add(association)
+    item = _item_evidence(row['item_id'], context['items_by_id'])
+    stable_item_id = str(item['id'])
+    page_order = row.get('page_order')
+    if page_order is None:
+        raise ValueError(f'page order is missing for file {file_id}; use the manifest/evidence mapping')
+    try:
+        page_order = int(page_order)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'page order is invalid for file {file_id}') from error
+    if page_order < 1:
+        raise ValueError(f'page order must be positive for file {file_id}')
+    page_key = (stable_item_id, page_order)
+    if page_key in seen_pages:
+        raise ValueError(f'duplicate item/page mapping: {stable_item_id} page {page_order}')
+    seen_pages.add(page_key)
+    return item, stable_item_id, page_order
+
+
+def _evidence_page(row, stable_item_id, page_order, context):
+    evidence_page = context['evidence_pages_by_id'].get((str(row['item_id']), str(row['page_id'])))
+    if evidence_page is None:
+        evidence_page = context['evidence_pages'].get((stable_item_id, page_order))
+    return evidence_page or {}
+
+
+def _manifest_for_row(row, item, stable_item_id, context):
+    manifest_url = row.get('manifest_url') or item.get('manifest_url')
+    manifest_entry = context['manifests'].get(manifest_url)
+    if manifest_entry is None and item.get('manifest_sha256'):
+        manifest_entry = context['manifests_by_sha256'].get(str(item['manifest_sha256']).lower())
+    if manifest_entry is None:
+        manifest_entry = context['compass_manifests'].get(str(row['item_id']))
+        if manifest_entry is None:
+            raise ValueError(f'no converted or Compass manifest for {stable_item_id}')
+        manifest_url = manifest_url or manifest_entry['url']
+    return manifest_entry, manifest_url
+
+
+def _page_canvas(row, stable_item_id, page_order, manifest_entry, evidence_page):
+    canvases = manifest_entry['canvases']
+    if page_order > len(canvases):
+        raise ValueError(f'manifest has no canvas for {stable_item_id} page {page_order}')
+    canvas = canvases[page_order - 1]
+    evidence_canvas = evidence_page.get('canvas') or evidence_page.get('canvas_id')
+    supplied_canvas = row.get('canvas_id')
+    if supplied_canvas and supplied_canvas != canvas['id']:
+        raise ValueError(f'export canvas does not match manifest for {stable_item_id} page {page_order}')
+    if evidence_canvas and evidence_canvas != canvas['id']:
+        raise ValueError(f'evidence canvas does not match manifest for {stable_item_id} page {page_order}')
+    return canvas
+
+
+def _object_metadata(row, expected_sha256, bucket, key, s3_client):
+    if s3_client is None:
+        raise ValueError('a read-only S3 client is required for HeadObject checks')
+    try:
+        head = _head_object(s3_client, bucket, key, row.get('version_id'))
+        s3_size = int(head['ContentLength'])
+        head_error = None
+    except Exception as error:
+        head, s3_size = {}, None
+        head_error = _head_error_code(error)
+    recorded_size = row.get('recorded_bytes')
+    issues = ['s3_head_error'] if head_error else []
+    if recorded_size is not None and s3_size is not None and int(recorded_size) != s3_size:
+        issues.append('recorded_size_mismatch')
+    remote_checksum = head.get('ChecksumSHA256')
+    if remote_checksum and expected_sha256:
+        remote_sha256 = base64.b64decode(remote_checksum).hex()
+        if remote_sha256 != expected_sha256:
+            issues.append('s3_checksum_mismatch')
+    return head, s3_size, head_error, issues
+
+
+def _page_metadata(manifest_entry, context):
+    manifest = manifest_entry['manifest']
+    raw_issue_date = _manifest_metadata_value(manifest, 'issue_date', context['prepared_metadata_labels'])
+    return {
+        'item_title': _text(manifest.get('label')),
+        'series': _manifest_metadata_value(manifest, 'series', context['prepared_metadata_labels']),
+        'issue_date': _normalize_issue_date(raw_issue_date),
+    }, raw_issue_date
+
+
+def _page_identity_fields(row, stable_item_id, page_order, evidence_page, canvas, manifest_url, metadata):
+    item_title, series, issue_date = metadata['item_title'], metadata['series'], metadata['issue_date']
+    return {
+        'schema_version': PAGE_INVENTORY_SCHEMA_VERSION,
+        'file_id': row['file_id'],
+        'page_id': row['page_id'],
+        'item_id': stable_item_id,
+        'source_item_id': row['item_id'],
+        'page_number': page_order,
+        'page_label': canvas['label'] or evidence_page.get('label', ''),
+        'canvas_id': canvas['id'],
+        'manifest_url': manifest_url,
+        'item_title': item_title,
+        'series': series,
+        'issue_date': issue_date,
+    }
+
+
+def _page_source_fields(row, item, evidence_page, expected_sha256, bucket, key, context, object_details):
+    head, s3_size, head_error, issues = object_details
+    recorded_size = row.get('recorded_bytes')
+    return {
+        'aspace_record': evidence_page.get('aspace_record') or item.get('aspace_record') or row.get('aspace_record'),
+        's3_bucket': bucket,
+        's3_key': key,
+        's3_version_id': head.get('VersionId'),
+        's3_etag': head.get('ETag'),
+        's3_status': 'unavailable' if head_error else 'verified',
+        's3_error': head_error,
+        'recorded_bytes': int(recorded_size) if recorded_size is not None else None,
+        's3_size': s3_size,
+        'sha256': expected_sha256,
+        'media_use': row.get('media_use'),
+        'campus_ids': _strings(row.get('campus_ids')),
+        'collection_ancestry': _paths(row.get('collection_ancestry')),
+        'ancestry_depth_limit_reached': bool(row.get('ancestry_depth_limit_reached')),
+        'publication_state': row.get('publication_state'),
+        'access_terms': _strings(row.get('access_terms')),
+        'access': _classify_access_prepared(
+            row.get('publication_state'),
+            row.get('access_terms'),
+            row.get('access_term_ids'),
+            context['prepared_access'],
+        ),
+        'issues': issues,
+    }
+
+
+def _inventory_page(
+    row,
+    item,
+    stable_item_id,
+    page_order,
+    evidence_page,
+    canvas,
+    manifest_entry,
+    manifest_url,
+    context,
+    expected_sha256,
+    bucket,
+    key,
+    object_details,
+):
+    metadata, raw_issue_date = _page_metadata(manifest_entry, context)
+    page = _page_identity_fields(row, stable_item_id, page_order, evidence_page, canvas, manifest_url, metadata)
+    page.update(_page_source_fields(row, item, evidence_page, expected_sha256, bucket, key, context, object_details))
+    return page, raw_issue_date
+
+
+def _build_inventory_page(row, context, s3_client, seen_file_associations, seen_pages):
+    item, stable_item_id, page_order = _validate_inventory_row(row, context, seen_file_associations, seen_pages)
+    evidence_page = _evidence_page(row, stable_item_id, page_order, context)
+    manifest_entry, manifest_url = _manifest_for_row(row, item, stable_item_id, context)
+    canvas = _page_canvas(row, stable_item_id, page_order, manifest_entry, evidence_page)
+    expected_sha256 = str(evidence_page.get('sha256') or '').lower()
+    supplied_sha256 = row.get('sha256') or row.get('expected_sha256')
+    if expected_sha256 and supplied_sha256 and str(supplied_sha256).lower() != expected_sha256:
+        raise ValueError(f'export checksum does not match evidence for {stable_item_id} page {page_order}')
+    bucket, key = _s3_source(row, context['source_bucket'])
+    object_details = _object_metadata(row, expected_sha256, bucket, key, s3_client)
+    return _inventory_page(
+        row,
+        item,
+        stable_item_id,
+        page_order,
+        evidence_page,
+        canvas,
+        manifest_entry,
+        manifest_url,
+        context,
+        expected_sha256,
+        bucket,
+        key,
+        object_details,
+    )
+
+
+def _build_inventory_pages(export_rows, context, s3_client):
+    pages, dates_unparsed = [], set()
+    seen_file_associations, seen_pages = set(), set()
+    for row in export_rows:
+        page, raw_issue_date = _build_inventory_page(row, context, s3_client, seen_file_associations, seen_pages)
+        if raw_issue_date and not page['issue_date']:
+            dates_unparsed.add(page['item_id'])
+        pages.append(page)
+    return pages, dates_unparsed
+
+
 def build_inventory(
     export_rows,
     evidence,
@@ -437,154 +687,15 @@ def build_inventory(
         raise ValueError('canvas sample size must be 1–100')
     if access_mapping is None:
         raise ValueError('a reviewed access mapping file is required')
-    prepared_access = _prepare_access_mapping(access_mapping)
-    prepared_metadata_labels = _prepare_manifest_metadata_labels(manifest_metadata_labels)
-    items_by_id, evidence_pages, evidence_pages_by_id = _evidence_maps(evidence)
-    manifests, manifests_by_sha256 = _read_manifests(manifest_directory)
-    compass_manifests = {}
-    if compass_manifest_directory:
-        from .manifests import read_manifest_index
-
-        for entry in read_manifest_index(compass_manifest_directory):
-            manifest = json.loads((Path(compass_manifest_directory) / entry['filename']).read_bytes())
-            canvases = _manifest_canvases(manifest)
-            if not canvases or any(not canvas['id'] for canvas in canvases):
-                raise ValueError(f'Compass manifest has missing canvas identifiers: {entry["filename"]}')
-            compass_manifests[entry['item_id']] = {
-                'url': entry['manifest_url'],
-                'manifest': manifest,
-                'canvases': canvases,
-            }
-    seen_file_associations, seen_pages = set(), set()
-    pages = []
-    dates_unparsed = set()
-
-    for row in export_rows:
-        if not isinstance(row, dict) or row.get('schema_version') != 1:
-            raise ValueError('export row has an unsupported schema version')
-        for field in ('file_id', 'page_id', 'item_id'):
-            if row.get(field) is None or str(row[field]) == '':
-                raise ValueError(f'export row is missing {field}')
-        file_id = str(row['file_id'])
-        association = (file_id, str(row['page_id']), str(row['item_id']))
-        if association in seen_file_associations:
-            raise ValueError(f'duplicate exported file/page association: {association}')
-        seen_file_associations.add(association)
-        item = _item_evidence(row['item_id'], items_by_id)
-        stable_item_id = str(item['id'])
-        page_order = row.get('page_order')
-        if page_order is None:
-            raise ValueError(f'page order is missing for file {file_id}; use the manifest/evidence mapping')
-        try:
-            page_order = int(page_order)
-        except (TypeError, ValueError) as error:
-            raise ValueError(f'page order is invalid for file {file_id}') from error
-        if page_order < 1:
-            raise ValueError(f'page order must be positive for file {file_id}')
-        page_key = (stable_item_id, page_order)
-        if page_key in seen_pages:
-            raise ValueError(f'duplicate item/page mapping: {stable_item_id} page {page_order}')
-        seen_pages.add(page_key)
-
-        evidence_page = evidence_pages_by_id.get((str(row['item_id']), str(row['page_id'])))
-        if evidence_page is None:
-            evidence_page = evidence_pages.get((stable_item_id, page_order))
-        manifest_url = row.get('manifest_url') or item.get('manifest_url')
-        manifest_entry = manifests.get(manifest_url)
-        if manifest_entry is None and item.get('manifest_sha256'):
-            manifest_entry = manifests_by_sha256.get(str(item['manifest_sha256']).lower())
-        if manifest_entry is None:
-            compass_manifest = compass_manifests.get(str(row['item_id']))
-            if compass_manifest is None:
-                raise ValueError(f'no converted or Compass manifest for {stable_item_id}')
-            manifest_entry = compass_manifest
-            manifest_url = manifest_url or compass_manifest['url']
-        manifest = manifest_entry['manifest']
-        canvases = manifest_entry['canvases']
-        if page_order > len(canvases):
-            raise ValueError(f'manifest has no canvas for {stable_item_id} page {page_order}')
-        canvas = canvases[page_order - 1]
-        evidence_page = evidence_page or {}
-        evidence_canvas = evidence_page.get('canvas') or evidence_page.get('canvas_id')
-        supplied_canvas = row.get('canvas_id')
-        if supplied_canvas and supplied_canvas != canvas['id']:
-            raise ValueError(f'export canvas does not match manifest for {stable_item_id} page {page_order}')
-        if evidence_canvas and evidence_canvas != canvas['id']:
-            raise ValueError(f'evidence canvas does not match manifest for {stable_item_id} page {page_order}')
-
-        expected_sha256 = str(evidence_page.get('sha256') or '').lower()
-        supplied_sha256 = row.get('sha256') or row.get('expected_sha256')
-        if expected_sha256 and supplied_sha256 and str(supplied_sha256).lower() != expected_sha256:
-            raise ValueError(f'export checksum does not match evidence for {stable_item_id} page {page_order}')
-        bucket, key = _s3_source(row, source_bucket)
-        if s3_client is None:
-            raise ValueError('a read-only S3 client is required for HeadObject checks')
-        head_error = None
-        try:
-            head = _head_object(s3_client, bucket, key, row.get('version_id'))
-            s3_size = int(head['ContentLength'])
-        except Exception as error:
-            head, s3_size = {}, None
-            head_error = _head_error_code(error)
-        recorded_size = row.get('recorded_bytes')
-        issues = []
-        if head_error:
-            issues.append('s3_head_error')
-        if recorded_size is not None and s3_size is not None and int(recorded_size) != s3_size:
-            issues.append('recorded_size_mismatch')
-        remote_checksum = head.get('ChecksumSHA256')
-        if remote_checksum and expected_sha256:
-            remote_sha256 = base64.b64decode(remote_checksum).hex()
-            if remote_sha256 != expected_sha256:
-                issues.append('s3_checksum_mismatch')
-        ancestry = _paths(row.get('collection_ancestry'))
-        item_title = _text(manifest.get('label'))
-        series = _manifest_metadata_value(manifest, 'series', prepared_metadata_labels)
-        raw_issue_date = _manifest_metadata_value(manifest, 'issue_date', prepared_metadata_labels)
-        issue_date = _normalize_issue_date(raw_issue_date)
-        if raw_issue_date and not issue_date:
-            dates_unparsed.add(stable_item_id)
-        page = {
-            'schema_version': PAGE_INVENTORY_SCHEMA_VERSION,
-            'file_id': row['file_id'],
-            'page_id': row['page_id'],
-            'item_id': stable_item_id,
-            'source_item_id': row['item_id'],
-            'page_number': page_order,
-            'page_label': canvas['label'] or evidence_page.get('label', ''),
-            'canvas_id': canvas['id'],
-            'manifest_url': manifest_url,
-            'item_title': item_title,
-            'series': series,
-            'issue_date': issue_date,
-            'aspace_record': (
-                evidence_page.get('aspace_record') or item.get('aspace_record') or row.get('aspace_record')
-            ),
-            's3_bucket': bucket,
-            's3_key': key,
-            's3_version_id': head.get('VersionId'),
-            's3_etag': head.get('ETag'),
-            's3_status': 'unavailable' if head_error else 'verified',
-            's3_error': head_error,
-            'recorded_bytes': int(recorded_size) if recorded_size is not None else None,
-            's3_size': s3_size,
-            'sha256': expected_sha256,
-            'media_use': row.get('media_use'),
-            'campus_ids': _strings(row.get('campus_ids')),
-            'collection_ancestry': ancestry,
-            'ancestry_depth_limit_reached': bool(row.get('ancestry_depth_limit_reached')),
-            'publication_state': row.get('publication_state'),
-            'access_terms': _strings(row.get('access_terms')),
-            'access': _classify_access_prepared(
-                row.get('publication_state'),
-                row.get('access_terms'),
-                row.get('access_term_ids'),
-                prepared_access,
-            ),
-            'issues': issues,
-        }
-        pages.append(page)
-
+    context = _inventory_context(
+        evidence,
+        manifest_directory,
+        compass_manifest_directory,
+        source_bucket,
+        access_mapping,
+        manifest_metadata_labels,
+    )
+    pages, dates_unparsed = _build_inventory_pages(export_rows, context, s3_client)
     pages.sort(key=lambda page: (page['item_id'], page['page_number'], str(page['file_id'])))
     return {'pages': pages, 'reconciliation': _report(pages, sample_size, dates_unparsed)}
 
