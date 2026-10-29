@@ -133,6 +133,63 @@ def _store_manifest(directory, item_id, body):
     return filename
 
 
+def _valid_fetch_options(requests_per_second, timeout):
+    if requests_per_second <= 0:
+        raise ValueError('requests per second must be positive')
+    if timeout <= 0:
+        raise ValueError('manifest request timeout must be positive')
+
+
+def _item_ids(export_rows):
+    item_ids = sorted({str(row.get('item_id', '')) for row in export_rows})
+    if any(not item_id for item_id in item_ids):
+        raise ValueError('every export row needs an item_id before fetching manifests')
+    return item_ids
+
+
+def _existing_entries(directory):
+    entries = _read_index(directory)
+    return {item_id: entry for item_id, entry in entries.items() if _valid_entry(directory, entry)}
+
+
+def _wait_for_request(last_request, interval, sleep_fn):
+    if last_request is not None:
+        elapsed = time.monotonic() - last_request
+        if elapsed < interval:
+            sleep_fn(interval - elapsed)
+    return time.monotonic()
+
+
+def _manifest_body(get, url):
+    body = get(url)
+    if isinstance(body, str):
+        body = body.encode()
+    if not isinstance(body, bytes) or len(body) > MAX_MANIFEST_BYTES:
+        raise ValueError('Compass manifest response is not bytes or exceeds the 25 MB safety limit')
+    try:
+        manifest = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError('Compass manifest response is not valid JSON') from error
+    if not isinstance(manifest, dict):
+        raise ValueError('Compass manifest response must be a JSON object')
+    return body
+
+
+def _fetch_manifest(directory, item_id, url, get):
+    body = _manifest_body(get, url)
+    filename = _store_manifest(directory, item_id, body)
+    entry = {
+        'schema_version': MANIFEST_INDEX_SCHEMA_VERSION,
+        'item_id': item_id,
+        'manifest_url': url,
+        'filename': filename,
+        'sha256': hashlib.sha256(body).hexdigest(),
+        'bytes': len(body),
+    }
+    _append_index(directory, entry)
+    return entry
+
+
 def fetch_manifests(
     export_rows,
     output_dir,
@@ -147,54 +204,19 @@ def fetch_manifests(
     ``fetcher`` is an injection point for deterministic offline tests. The default
     performs HTTPS GETs only when this function is called by the operator command.
     """
-    if requests_per_second <= 0:
-        raise ValueError('requests per second must be positive')
-    if timeout <= 0:
-        raise ValueError('manifest request timeout must be positive')
+    _valid_fetch_options(requests_per_second, timeout)
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(directory, 0o700)
-    entries = _read_index(directory)
-    for item_id, entry in list(entries.items()):
-        if not _valid_entry(directory, entry):
-            entries.pop(item_id)
-
-    item_ids = sorted({str(row.get('item_id', '')) for row in export_rows})
-    if any(not item_id for item_id in item_ids):
-        raise ValueError('every export row needs an item_id before fetching manifests')
+    entries = _existing_entries(directory)
+    item_ids = _item_ids(export_rows)
     get = fetcher or (lambda url: _http_get(url, timeout))
     request_interval = 1.0 / requests_per_second
     last_request = None
     for item_id in item_ids:
-        existing = entries.get(item_id)
-        if existing and _valid_entry(directory, existing):
+        if item_id in entries:
             continue
         url = _manifest_url(base_url, item_id)
-        if last_request is not None:
-            elapsed = time.monotonic() - last_request
-            if elapsed < request_interval:
-                sleep_fn(request_interval - elapsed)
-        last_request = time.monotonic()
-        body = get(url)
-        if isinstance(body, str):
-            body = body.encode()
-        if not isinstance(body, bytes) or len(body) > MAX_MANIFEST_BYTES:
-            raise ValueError('Compass manifest response is not bytes or exceeds the 25 MB safety limit')
-        try:
-            manifest = json.loads(body)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError('Compass manifest response is not valid JSON') from error
-        if not isinstance(manifest, dict):
-            raise ValueError('Compass manifest response must be a JSON object')
-        filename = _store_manifest(directory, item_id, body)
-        entry = {
-            'schema_version': MANIFEST_INDEX_SCHEMA_VERSION,
-            'item_id': item_id,
-            'manifest_url': url,
-            'filename': filename,
-            'sha256': hashlib.sha256(body).hexdigest(),
-            'bytes': len(body),
-        }
-        _append_index(directory, entry)
-        entries[item_id] = entry
+        last_request = _wait_for_request(last_request, request_interval, sleep_fn)
+        entries[item_id] = _fetch_manifest(directory, item_id, url, get)
     return [entries[item_id] for item_id in item_ids]
