@@ -43,12 +43,7 @@ def _page_identifier(page):
     return match.group(1) if match else 'page-1'
 
 
-def hocr_to_miniocr(hocr):
-    """Return compact MiniOCR markup for one well-formed hOCR page.
-
-    The input must contain one ``ocr_page`` and at least one word with a valid
-    bounding box. Coordinates are emitted as MiniOCR x/y/width/height values.
-    """
+def _parse_page(hocr):
     if not isinstance(hocr, str):
         raise TypeError('hOCR input must be text')
     if '<!ENTITY' in hocr.upper():
@@ -65,11 +60,17 @@ def hocr_to_miniocr(hocr):
     left, top, right, bottom = _bounds(page, 'hOCR page')
     if (left, top) != (0, 0) or right == 0 or bottom == 0:
         raise ValueError('hOCR page bbox must start at 0,0 and have positive dimensions')
-    width, height = right, bottom
+    return page, right, bottom
 
+
+def _page_words(page):
     words = [element for element in page.iter() if _has_class(element, 'ocrx_word', 'ocr_word')]
     if not words:
         raise ValueError('expected nonempty hOCR page')
+    return words
+
+
+def _word_geometry(words, width, height):
     geometry = {}
     for word in words:
         x, y, word_right, word_bottom = _bounds(word, 'hOCR word')
@@ -79,7 +80,10 @@ def hocr_to_miniocr(hocr):
         if not text:
             raise ValueError('hOCR word has no text')
         geometry[id(word)] = (x, y, word_right - x, word_bottom - y, text)
+    return geometry
 
+
+def _line_words(page, words, geometry):
     line_words = []
     assigned = set()
     for line in page.iter():
@@ -92,7 +96,10 @@ def hocr_to_miniocr(hocr):
     remaining = [word for word in words if id(word) not in assigned]
     if remaining:
         line_words.append(remaining)
+    return line_words
 
+
+def _serialize_miniocr(page, width, height, line_words, geometry):
     root = ET.Element('ocr')
     mini_page = ET.SubElement(
         root,
@@ -118,3 +125,16 @@ def hocr_to_miniocr(hocr):
             if index < len(line) - 1:
                 mini_word.tail = ' '
     return ET.tostring(root, encoding='unicode', short_empty_elements=True)
+
+
+def hocr_to_miniocr(hocr):
+    """Return compact MiniOCR markup for one well-formed hOCR page.
+
+    The input must contain one ``ocr_page`` and at least one word with a valid
+    bounding box. Coordinates are emitted as MiniOCR x/y/width/height values.
+    """
+    page, width, height = _parse_page(hocr)
+    words = _page_words(page)
+    geometry = _word_geometry(words, width, height)
+    line_words = _line_words(page, words, geometry)
+    return _serialize_miniocr(page, width, height, line_words, geometry)
