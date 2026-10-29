@@ -48,12 +48,12 @@ def validate_hocr(data, canvas):
     return data.decode('utf-8')
 
 
-def build_documents(evidence, source, allowed, corpus):
-    if not re.fullmatch(r'[a-z0-9-]{1,64}', corpus):
-        raise ValueError('invalid corpus identifier')
-    items = {item['id']: item for item in evidence['items']}
+def _validate_allowlist(items, allowed):
     if not allowed or not allowed <= items.keys():
         raise ValueError('explicit known public item allowlist required')
+
+
+def _load_manifests(items, allowed, source):
     manifests = {}
     for item_id in allowed:
         if not re.fullmatch(r'[a-z0-9-]{1,64}', item_id):
@@ -62,60 +62,85 @@ def build_documents(evidence, source, allowed, corpus):
         manifests[item_id] = json.loads(
             checked_bytes(local_file(source, item_id + '-manifest.json'), item['manifest_sha256'])
         )
-    documents, seen = [], set()
-    for page in evidence['pages']:
-        item_id = page['item']
-        if item_id not in allowed:
-            continue
-        item = items[item_id]
-        canvases = manifests[item_id]['sequences'][0]['canvases']
-        number = page['page']
-        if type(number) is not int or not 1 <= number <= len(canvases):
-            raise ValueError('invalid canvas page number')
-        canvas = canvases[number - 1]
-        if (
-            page['canvas'] != canvas['@id']
-            or page['hocr_url'] != canvas['seeAlso']['@id']
-            or page['label'] != canvas['label']
-            or page['aspace_record'] != item['aspace_record']
-        ):
-            raise ValueError('canvas association mismatch')
-        page_id = corpus + ':' + item_id + ':' + hashlib.sha256(page['canvas'].encode()).hexdigest()[:24]
-        if page_id in seen:
-            raise ValueError('duplicate page identifier')
-        seen.add(page_id)
-        data = checked_bytes(local_file(source, page['local_file']), page['sha256'])
-        document = {
-            'id': page_id,
-            'corpus_id': corpus,
-            'access': 'public',
-            'item_id': item_id,
-            'collection_id': urllib.parse.urlparse(item['aspace_collection']).path,
-            'title': item['title'],
-            'page_number': number,
-            'page_label': page['label'],
-            'canvas_id': page['canvas'],
-            'source_manifest_url': item['manifest_url'],
-            'aspace_record': item['aspace_record'],
-            'source_sha256': page['sha256'],
-            'ocr': validate_hocr(data, canvas),
-        }
-        series = item.get('series')
-        if series is not None and str(series).strip():
-            document['series'] = str(series).strip()
-        issue_date = item.get('issue_date')
-        if issue_date is not None and str(issue_date).strip():
-            issue_date = str(issue_date).strip()
-            document['issue_date'] = issue_date
-            year = _year(issue_date)
-            if year != '':
-                document['year'] = year
-        documents.append(document)
+    return manifests
+
+
+def _page_canvas(page, item, canvases):
+    number = page['page']
+    if type(number) is not int or not 1 <= number <= len(canvases):
+        raise ValueError('invalid canvas page number')
+    canvas = canvases[number - 1]
+    if (
+        page['canvas'] != canvas['@id']
+        or page['hocr_url'] != canvas['seeAlso']['@id']
+        or page['label'] != canvas['label']
+        or page['aspace_record'] != item['aspace_record']
+    ):
+        raise ValueError('canvas association mismatch')
+    return number, canvas
+
+
+def _publication_fields(document, item):
+    series = item.get('series')
+    if series is not None and str(series).strip():
+        document['series'] = str(series).strip()
+    issue_date = item.get('issue_date')
+    if issue_date is not None and str(issue_date).strip():
+        issue_date = str(issue_date).strip()
+        document['issue_date'] = issue_date
+        year = _year(issue_date)
+        if year != '':
+            document['year'] = year
+    return document
+
+
+def _page_document(page, items, manifests, source, corpus, seen):
+    item_id = page['item']
+    item = items[item_id]
+    canvases = manifests[item_id]['sequences'][0]['canvases']
+    number, canvas = _page_canvas(page, item, canvases)
+    page_id = corpus + ':' + item_id + ':' + hashlib.sha256(page['canvas'].encode()).hexdigest()[:24]
+    if page_id in seen:
+        raise ValueError('duplicate page identifier')
+    seen.add(page_id)
+    data = checked_bytes(local_file(source, page['local_file']), page['sha256'])
+    document = {
+        'id': page_id,
+        'corpus_id': corpus,
+        'access': 'public',
+        'item_id': item_id,
+        'collection_id': urllib.parse.urlparse(item['aspace_collection']).path,
+        'title': item['title'],
+        'page_number': number,
+        'page_label': page['label'],
+        'canvas_id': page['canvas'],
+        'source_manifest_url': item['manifest_url'],
+        'aspace_record': item['aspace_record'],
+        'source_sha256': page['sha256'],
+        'ocr': validate_hocr(data, canvas),
+    }
+    return _publication_fields(document, item)
+
+
+def _validate_page_set(documents, allowed):
     if not documents or len(documents) > 10000:
         raise ValueError('pilot corpus must contain 1–10000 pages')
     for item_id in allowed:
         if not any(d['item_id'] == item_id for d in documents):
             raise ValueError('allowlisted item has no pages')
+
+
+def build_documents(evidence, source, allowed, corpus):
+    if not re.fullmatch(r'[a-z0-9-]{1,64}', corpus):
+        raise ValueError('invalid corpus identifier')
+    items = {item['id']: item for item in evidence['items']}
+    _validate_allowlist(items, allowed)
+    manifests = _load_manifests(items, allowed, source)
+    documents, seen = [], set()
+    for page in evidence['pages']:
+        if page['item'] in allowed:
+            documents.append(_page_document(page, items, manifests, source, corpus, seen))
+    _validate_page_set(documents, allowed)
     return documents
 
 
