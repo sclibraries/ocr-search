@@ -66,6 +66,30 @@ class MiniOcrTests(unittest.TestCase):
 
         self.assertEqual(root.find('.//w').text, 'A & B')
 
+    def test_conversion_keeps_line_groups_alternatives_and_unassigned_words(self):
+        self.require_converter()
+        source = """<html><body><div class="ocr_page" id="p2" title="bbox 0 0 30 20">
+          <span class="ocr_line"><span class="ocrx_word" title="bbox 1 1 10 5">
+            <span class="alternatives"><ins>colour</ins><del>color</del></span>
+          </span></span>
+          <span class="ocr_line"><span class="ocrx_word" title="bbox 2 7 12 11">second</span></span>
+          <span class="ocrx_word" title="bbox 3 13 13 17">loose</span>
+        </div></body></html>"""
+
+        root = ET.fromstring(hocr_to_miniocr(source))
+        lines = [[word.text for word in line.findall('w')] for line in root.findall('.//l')]
+
+        self.assertEqual(lines, [['colour\u21ffcolor'], ['second'], ['loose']])
+
+    def test_conversion_rejects_words_outside_page_bounds(self):
+        self.require_converter()
+        source = """<html><body><div class="ocr_page" title="bbox 0 0 10 10">
+          <span class="ocrx_word" title="bbox 8 8 12 12">outside</span>
+        </div></body></html>"""
+
+        with self.assertRaisesRegex(ValueError, 'outside page bounds'):
+            hocr_to_miniocr(source)
+
 
 if __name__ == '__main__':
     unittest.main()
