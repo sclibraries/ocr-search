@@ -80,19 +80,17 @@ def make_page(doc_id, corpus, item_id, page_number, series, year, ocr):
     }
 
 
-def verify(base_url):
+def _miniocr_converter():
     indexer_path = str(ROOT / 'indexer')
     if indexer_path not in sys.path:
         sys.path.insert(0, indexer_path)
     from miniocr import hocr_to_miniocr
 
-    token = uuid.uuid4().hex[:12]
-    corpus = 'schema-check-' + token
-    comparison_corpus = 'schema-compare-' + token
+    return hocr_to_miniocr
+
+
+def _pilot_documents(token, corpus, comparison_corpus, hocr):
     legacy_id = 'legacy-' + token
-    document_ids = [legacy_id]
-    synthetic_files = sorted(FIXTURES.glob('demo-*.hocr'))
-    hocr = (FIXTURES / 'demo-a-01.hocr').read_text(encoding='utf-8')
     documents = [
         {
             'id': legacy_id,
@@ -116,189 +114,229 @@ def verify(base_url):
         ]
     )
     stem_id = 'stem-' + token
+    stemmed_hocr = hocr.replace('copper', 'vote', 1)
     documents.append(
-        make_page(
-            stem_id,
-            comparison_corpus,
-            'demo-stem-item',
-            1,
-            'Synthetic Stem Publication',
-            1932,
-            hocr.replace('copper', 'vote', 1),
-        )
+        make_page(stem_id, comparison_corpus, 'demo-stem-item', 1, 'Synthetic Stem Publication', 1932, stemmed_hocr)
     )
-    document_ids.extend(doc['id'] for doc in documents[1:])
+    return documents, legacy_id, stem_id
 
-    hocr_bytes = 0
-    miniocr_bytes = 0
-    comparison_pairs = []
-    for path in synthetic_files:
-        hocr_text = path.read_text(encoding='utf-8')
-        miniocr_text = hocr_to_miniocr(hocr_text)
-        hocr_bytes += len(hocr_text.encode('utf-8'))
-        miniocr_bytes += len(miniocr_text.encode('utf-8'))
-        item_id = 'demo-a-item' if path.name.startswith('demo-a-') else 'demo-b-item'
-        page_number = 1 if '-01.' in path.name else 2
-        series = 'Synthetic A' if item_id == 'demo-a-item' else 'Synthetic B'
-        year = 1927 if item_id == 'demo-a-item' else 1928
+
+def _comparison_metadata(path):
+    item_id = 'demo-a-item' if path.name.startswith('demo-a-') else 'demo-b-item'
+    page_number = 1 if '-01.' in path.name else 2
+    series = 'Synthetic A' if item_id == 'demo-a-item' else 'Synthetic B'
+    year = 1927 if item_id == 'demo-a-item' else 1928
+    return item_id, page_number, series, year
+
+
+def _comparison_documents(files, token, comparison_corpus, converter):
+    documents, pairs = [], []
+    hocr_bytes = miniocr_bytes = 0
+    for path in files:
+        hocr = path.read_text(encoding='utf-8')
+        miniocr = converter(hocr)
+        hocr_bytes += len(hocr.encode('utf-8'))
+        miniocr_bytes += len(miniocr.encode('utf-8'))
+        item_id, page_number, series, year = _comparison_metadata(path)
         hocr_id = 'hocr-' + token + '-' + path.stem
         miniocr_id = 'miniocr-' + token + '-' + path.stem
-        documents.append(make_page(hocr_id, comparison_corpus, item_id, page_number, series, year, hocr_text))
-        documents.append(make_page(miniocr_id, comparison_corpus, item_id, page_number, series, year, miniocr_text))
-        document_ids.extend((hocr_id, miniocr_id))
-        comparison_pairs.append((hocr_id, miniocr_id, SYNTHETIC_TERMS[path.name]))
+        documents.append(make_page(hocr_id, comparison_corpus, item_id, page_number, series, year, hocr))
+        documents.append(make_page(miniocr_id, comparison_corpus, item_id, page_number, series, year, miniocr))
+        pairs.append((hocr_id, miniocr_id, SYNTHETIC_TERMS[path.name]))
+    return documents, pairs, hocr_bytes, miniocr_bytes
 
-    comparison_percent = 100.0 * (hocr_bytes - miniocr_bytes) / hocr_bytes
 
-    def highlight_signature(doc_id, word):
-        result = request(
-            base_url,
-            '/select',
-            {
-                'q': f'ocr:{word}',
-                'fq': [f'corpus_id:{comparison_corpus}', f'id:{doc_id}'],
-                'fl': 'id',
-                'hl': 'true',
-                'hl.ocr.fl': 'ocr',
-                'hl.ocr.absoluteHighlights': 'true',
-                'wt': 'json',
-            },
-        )
-        if result['response']['numFound'] != 1:
-            raise AssertionError(f'expected one highlighted document for {doc_id}')
-        document = result['response']['docs'][0]
-        highlighting = result.get('ocrHighlighting', {}).get(doc_id)
-        if not highlighting:
-            highlighting = document.get('ocrHighlighting')
-        if not highlighting:
-            raise AssertionError(f'no OCR highlights returned for {doc_id}')
-        ocr_highlighting = highlighting.get('ocr') if isinstance(highlighting, dict) else highlighting
-        snippets = ocr_highlighting.get('snippets') if isinstance(ocr_highlighting, dict) else ocr_highlighting
-        if not snippets:
-            raise AssertionError(f'no OCR snippets returned for {doc_id}')
-        keys = ('text', 'pages', 'regions', 'highlights')
-        return [{key: snippet.get(key) for key in keys} for snippet in snippets]
+def _verification_fixture():
+    converter = _miniocr_converter()
+    token = uuid.uuid4().hex[:12]
+    corpus = 'schema-check-' + token
+    comparison_corpus = 'schema-compare-' + token
+    synthetic_files = sorted(FIXTURES.glob('demo-*.hocr'))
+    hocr = (FIXTURES / 'demo-a-01.hocr').read_text(encoding='utf-8')
+    documents, legacy_id, stem_id = _pilot_documents(token, corpus, comparison_corpus, hocr)
+    comparison_docs, comparison_pairs, hocr_bytes, miniocr_bytes = _comparison_documents(
+        synthetic_files, token, comparison_corpus, converter
+    )
+    documents.extend(comparison_docs)
+    return {
+        'corpus': corpus,
+        'comparison_corpus': comparison_corpus,
+        'legacy_id': legacy_id,
+        'stem_id': stem_id,
+        'documents': documents,
+        'document_ids': [document['id'] for document in documents],
+        'comparison_pairs': comparison_pairs,
+        'hocr_bytes': hocr_bytes,
+        'miniocr_bytes': miniocr_bytes,
+    }
+
+
+def _highlight_signature(base_url, comparison_corpus, doc_id, word):
+    result = request(
+        base_url,
+        '/select',
+        {
+            'q': f'ocr:{word}',
+            'fq': [f'corpus_id:{comparison_corpus}', f'id:{doc_id}'],
+            'fl': 'id',
+            'hl': 'true',
+            'hl.ocr.fl': 'ocr',
+            'hl.ocr.absoluteHighlights': 'true',
+            'wt': 'json',
+        },
+    )
+    if result['response']['numFound'] != 1:
+        raise AssertionError(f'expected one highlighted document for {doc_id}')
+    document = result['response']['docs'][0]
+    highlighting = result.get('ocrHighlighting', {}).get(doc_id) or document.get('ocrHighlighting')
+    if not highlighting:
+        raise AssertionError(f'no OCR highlights returned for {doc_id}')
+    ocr_highlighting = highlighting.get('ocr') if isinstance(highlighting, dict) else highlighting
+    snippets = ocr_highlighting.get('snippets') if isinstance(ocr_highlighting, dict) else ocr_highlighting
+    if not snippets:
+        raise AssertionError(f'no OCR snippets returned for {doc_id}')
+    keys = ('text', 'pages', 'regions', 'highlights')
+    return [{key: snippet.get(key) for key in keys} for snippet in snippets]
+
+
+def _check_stemming(base_url, comparison_corpus, stem_id):
+    result = request(
+        base_url,
+        '/select',
+        {'q': 'ocr:voting', 'fq': [f'corpus_id:{comparison_corpus}', f'id:{stem_id}'], 'rows': '0', 'wt': 'json'},
+    )['response']
+    if result['numFound'] != 1:
+        raise AssertionError('query "voting" did not match the synthetic page containing "vote"')
+
+
+def _check_grouping(base_url, corpus):
+    grouped = request(
+        base_url,
+        '/select',
+        {
+            'q': '*:*',
+            'fq': f'corpus_id:{corpus}',
+            'group': 'true',
+            'group.field': 'item_id',
+            'group.ngroups': 'true',
+            'group.limit': '10',
+            'rows': '10',
+            'wt': 'json',
+        },
+    )['grouped']['item_id']
+    if grouped['ngroups'] != 3:
+        raise AssertionError(f'expected 3 item groups, got {grouped["ngroups"]}')
+    page_counts = sorted(group['doclist']['numFound'] for group in grouped['groups'])
+    if page_counts != [1, 1, 2]:
+        raise AssertionError(f'expected group page counts [1, 1, 2], got {page_counts}')
+    return grouped, page_counts
+
+
+def _check_facets(base_url, corpus):
+    result = request(
+        base_url,
+        '/select',
+        {
+            'q': '*:*',
+            'fq': f'corpus_id:{corpus}',
+            'rows': '0',
+            'facet': 'true',
+            'facet.mincount': '1',
+            'facet.field': ['series', 'collection_id', 'issue_date', 'year'],
+            'wt': 'json',
+        },
+    )['facet_counts']['facet_fields']
+    expected = {
+        'series': ['Demo A Publication', 2, 'Demo B Publication', 1],
+        'year': ['1927', 2, '1928', 1],
+        'collection_id': ['/collection/demo', 4],
+        'issue_date': ['1927-12', 2, '1928-12', 1],
+    }
+    for field, values in expected.items():
+        if result[field] != values:
+            raise AssertionError(f'unexpected {field} facet counts: {result[field]}')
+    return result
+
+
+def _check_stored_fields(base_url, document):
+    fields = (
+        'title',
+        'page_label',
+        'source_manifest_url',
+        'series',
+        'issue_date',
+        'year',
+        'source_bucket',
+        'source_key',
+        'source_version_id',
+        'source_etag',
+        'schema_version',
+    )
+    stored = request(
+        base_url,
+        '/select',
+        {'q': f'id:{document["id"]}', 'fl': ','.join(fields), 'wt': 'json'},
+    )['response']['docs'][0]
+    for field in fields:
+        if stored.get(field) != document[field]:
+            raise AssertionError(f'stored field {field} did not round-trip')
+
+
+def _check_highlights(base_url, comparison_corpus, pairs):
+    for hocr_id, miniocr_id, word in pairs:
+        hocr = _highlight_signature(base_url, comparison_corpus, hocr_id, word)
+        miniocr = _highlight_signature(base_url, comparison_corpus, miniocr_id, word)
+        if hocr != miniocr:
+            raise AssertionError(f'hOCR and MiniOCR highlights differ for {word}')
+    return len(pairs)
+
+
+def _check_legacy_document(base_url, legacy_id):
+    result = request(
+        base_url,
+        '/select',
+        {
+            'q': f'id:{legacy_id}',
+            'fl': 'id,title,page_label,source_manifest_url,schema_version,series,year',
+            'wt': 'json',
+        },
+    )['response']
+    if result['numFound'] != 1 or 'schema_version' in result['docs'][0]:
+        raise AssertionError('legacy pilot document did not remain readable with new fields absent')
+
+
+def _verification_summary(data, grouped, page_counts, facets, highlight_count):
+    reduction = 100.0 * (data['hocr_bytes'] - data['miniocr_bytes']) / data['hocr_bytes']
+    return {
+        'groups': grouped['ngroups'],
+        'group_page_counts': page_counts,
+        'legacy_documents': 1,
+        'series_facets': facets['series'],
+        'year_facets': facets['year'],
+        'synthetic_hocr_field_bytes': data['hocr_bytes'],
+        'synthetic_miniocr_field_bytes': data['miniocr_bytes'],
+        'synthetic_field_size_reduction_percent': round(reduction, 1),
+        'highlight_comparisons': highlight_count,
+        'stem_check': 'voting matches vote',
+    }
+
+
+def verify(base_url):
+    """Exercise grouping, facets, field storage and highlighting with synthetic pages."""
+    data = _verification_fixture()
 
     try:
-        request(base_url, '/update', {'commit': 'true'}, documents)
-
-        stemmed = request(
-            base_url,
-            '/select',
-            {
-                'q': 'ocr:voting',
-                'fq': [f'corpus_id:{comparison_corpus}', f'id:{stem_id}'],
-                'rows': '0',
-                'wt': 'json',
-            },
-        )['response']
-        if stemmed['numFound'] != 1:
-            raise AssertionError('query "voting" did not match the synthetic page containing "vote"')
-
-        grouped = request(
-            base_url,
-            '/select',
-            {
-                'q': '*:*',
-                'fq': f'corpus_id:{corpus}',
-                'group': 'true',
-                'group.field': 'item_id',
-                'group.ngroups': 'true',
-                'group.limit': '10',
-                'rows': '10',
-                'wt': 'json',
-            },
-        )['grouped']['item_id']
-        if grouped['ngroups'] != 3:
-            raise AssertionError(f'expected 3 item groups, got {grouped["ngroups"]}')
-        group_page_counts = sorted(group['doclist']['numFound'] for group in grouped['groups'])
-        if group_page_counts != [1, 1, 2]:
-            raise AssertionError(f'expected group page counts [1, 1, 2], got {group_page_counts}')
-
-        faceted = request(
-            base_url,
-            '/select',
-            {
-                'q': '*:*',
-                'fq': f'corpus_id:{corpus}',
-                'rows': '0',
-                'facet': 'true',
-                'facet.mincount': '1',
-                'facet.field': ['series', 'collection_id', 'issue_date', 'year'],
-                'wt': 'json',
-            },
-        )['facet_counts']['facet_fields']
-        if faceted['series'] != ['Demo A Publication', 2, 'Demo B Publication', 1]:
-            raise AssertionError(f'unexpected series facet counts: {faceted["series"]}')
-        if faceted['year'] != ['1927', 2, '1928', 1]:
-            raise AssertionError(f'unexpected year facet counts: {faceted["year"]}')
-        if faceted['collection_id'] != ['/collection/demo', 4]:
-            raise AssertionError(f'unexpected collection facet counts: {faceted["collection_id"]}')
-        if faceted['issue_date'] != ['1927-12', 2, '1928-12', 1]:
-            raise AssertionError(f'unexpected issue-date facet counts: {faceted["issue_date"]}')
-
-        stored_fields = (
-            'title',
-            'page_label',
-            'source_manifest_url',
-            'series',
-            'issue_date',
-            'year',
-            'source_bucket',
-            'source_key',
-            'source_version_id',
-            'source_etag',
-            'schema_version',
-        )
-        stored_doc = request(
-            base_url,
-            '/select',
-            {
-                'q': f'id:{documents[1]["id"]}',
-                'fl': ','.join(stored_fields),
-                'wt': 'json',
-            },
-        )['response']['docs'][0]
-        for field in stored_fields:
-            if stored_doc.get(field) != documents[1][field]:
-                raise AssertionError(f'stored field {field} did not round-trip')
-
-        for hocr_id, miniocr_id, word in comparison_pairs:
-            hocr_highlights = highlight_signature(hocr_id, word)
-            miniocr_highlights = highlight_signature(miniocr_id, word)
-            if hocr_highlights != miniocr_highlights:
-                raise AssertionError(f'hOCR and MiniOCR highlights differ for {word}')
-
-        legacy = request(
-            base_url,
-            '/select',
-            {
-                'q': f'id:{legacy_id}',
-                'fl': 'id,title,page_label,source_manifest_url,schema_version,series,year',
-                'wt': 'json',
-            },
-        )['response']
-        if legacy['numFound'] != 1 or 'schema_version' in legacy['docs'][0]:
-            raise AssertionError('legacy pilot document did not remain readable with new fields absent')
-
-        return {
-            'groups': grouped['ngroups'],
-            'group_page_counts': group_page_counts,
-            'legacy_documents': 1,
-            'series_facets': faceted['series'],
-            'year_facets': faceted['year'],
-            'synthetic_hocr_field_bytes': hocr_bytes,
-            'synthetic_miniocr_field_bytes': miniocr_bytes,
-            'synthetic_field_size_reduction_percent': round(comparison_percent, 1),
-            'highlight_comparisons': len(comparison_pairs),
-            'stem_check': 'voting matches vote',
-        }
+        request(base_url, '/update', {'commit': 'true'}, data['documents'])
+        _check_stemming(base_url, data['comparison_corpus'], data['stem_id'])
+        grouped, page_counts = _check_grouping(base_url, data['corpus'])
+        facets = _check_facets(base_url, data['corpus'])
+        _check_stored_fields(base_url, data['documents'][1])
+        highlight_count = _check_highlights(base_url, data['comparison_corpus'], data['comparison_pairs'])
+        _check_legacy_document(base_url, data['legacy_id'])
+        return _verification_summary(data, grouped, page_counts, facets, highlight_count)
     finally:
         request(
-            base_url,
-            '/update',
-            {'commit': 'true'},
-            {'delete': [{'id': doc_id} for doc_id in document_ids]},
+            base_url, '/update', {'commit': 'true'}, {'delete': [{'id': doc_id} for doc_id in data['document_ids']]}
         )
 
 
