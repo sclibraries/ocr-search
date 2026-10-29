@@ -54,6 +54,42 @@ class HocrParser(HTMLParser):
             self.current_word['text'] += data
 
 
+def _page_failure(parser):
+    if not parser.pages:
+        return {'status': 'not_hocr'}
+    if parser.invalid or parser.stack:
+        return {'status': 'malformed_html'}
+    if len(parser.pages) != 1:
+        return {'status': 'multiple_ocr_pages', 'page_count': len(parser.pages)}
+    return None
+
+
+def _blank_placeholder(word, page):
+    box = word['box']
+    if not box or word['text'].strip():
+        return False
+    # Legacy exports can include whitespace placeholders with no drawable area.
+    inside_page = 0 <= box[0] <= box[2] <= page[2] and 0 <= box[1] <= box[3] <= page[3]
+    zero_area = box[0] == box[2] or box[1] == box[3]
+    return inside_page and zero_area
+
+
+def _valid_word_box(box, page):
+    return bool(box and 0 <= box[0] < box[2] <= page[2] and 0 <= box[1] < box[3] <= page[3])
+
+
+def _word_summary(words, page):
+    skipped_blank_words = 0
+    for word in words:
+        if _blank_placeholder(word, page):
+            skipped_blank_words += 1
+            continue
+        if not _valid_word_box(word['box'], page):
+            return None
+    count = sum(bool(word['text'].strip()) for word in words)
+    return skipped_blank_words, count
+
+
 def inspect_hocr(data):
     if b'<!ENTITY' in data.upper():
         return {'status': 'unsupported_entity_declaration'}
@@ -64,28 +100,16 @@ def inspect_hocr(data):
     parser = HocrParser()
     parser.feed(text)
     parser.close()
-    if not parser.pages:
-        return {'status': 'not_hocr'}
-    if parser.invalid or parser.stack:
-        return {'status': 'malformed_html'}
-    if len(parser.pages) != 1:
-        return {'status': 'multiple_ocr_pages', 'page_count': len(parser.pages)}
+    failure = _page_failure(parser)
+    if failure:
+        return failure
     page = parser.pages[0]
     if not page or page[0:2] != [0, 0] or page[2] <= 0 or page[3] <= 0:
         return {'status': 'invalid_coordinates'}
-    skipped_blank_words = 0
-    for word in parser.words:
-        box = word['box']
-        # Legacy exports contain whitespace placeholders with no drawable area.
-        if box and not word['text'].strip():
-            inside_page = 0 <= box[0] <= box[2] <= page[2] and 0 <= box[1] <= box[3] <= page[3]
-            zero_area = box[0] == box[2] or box[1] == box[3]
-            if inside_page and zero_area:
-                skipped_blank_words += 1
-                continue
-        if not box or not (0 <= box[0] < box[2] <= page[2] and 0 <= box[1] < box[3] <= page[3]):
-            return {'status': 'invalid_coordinates'}
-    count = sum(bool(word['text'].strip()) for word in parser.words)
+    word_summary = _word_summary(parser.words, page)
+    if word_summary is None:
+        return {'status': 'invalid_coordinates'}
+    skipped_blank_words, count = word_summary
     return {
         'status': 'valid_hocr' if count else 'empty_hocr',
         'word_count': count,
