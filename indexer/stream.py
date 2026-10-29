@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import date
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -28,6 +29,19 @@ _BBOX = re.compile(r'\bbbox (\d+) (\d+) (\d+) (\d+)')
 
 class StreamIndexError(Exception):
     """An inventory row could not be streamed, validated or indexed."""
+
+
+@dataclass(frozen=True)
+class IndexOptions:
+    corpus_id: str
+    batch_size: int
+    retries: int
+    backoff_seconds: float
+    max_page_bytes: int
+    dry_run: bool
+    retry_failed: bool
+    inventory_version_id: str
+    sleep_fn: object
 
 
 def page_document_id(corpus_id, item_id, canvas_id):
@@ -377,6 +391,46 @@ def _retry(operation, retries, backoff_seconds, sleep_fn):
             sleep_fn(backoff_seconds * (2**attempt))
 
 
+def _validate_hocr_object(response, version_id, expected_etag, expected_size):
+    if str(response.get('VersionId') or '') != version_id:
+        raise StreamIndexError('S3 returned a different object version')
+    returned_etag = str(response.get('ETag') or '')
+    if expected_etag and returned_etag != expected_etag:
+        raise StreamIndexError('S3 ETag does not match the inventory')
+    content_length = response.get('ContentLength')
+    if expected_size is not None and content_length is not None and int(expected_size) != int(content_length):
+        raise StreamIndexError('S3 object size does not match the inventory')
+    return content_length
+
+
+def _read_hocr_chunks(body, content_length, max_page_bytes):
+    chunks = bytearray()
+    digest = hashlib.sha256()
+    while True:
+        chunk = body.read(min(64 * 1024, max_page_bytes + 1 - len(chunks)))
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        digest.update(chunk)
+        if len(chunks) > max_page_bytes:
+            raise StreamIndexError(f'hOCR page exceeds {max_page_bytes} bytes')
+    if content_length is not None and len(chunks) != int(content_length):
+        raise StreamIndexError('S3 response length differs from ContentLength')
+    return bytes(chunks), digest.hexdigest()
+
+
+def _consume_hocr_response(response, version_id, expected_etag, expected_size, expected_sha256, max_page_bytes):
+    body = response['Body']
+    try:
+        content_length = _validate_hocr_object(response, version_id, expected_etag, expected_size)
+        data, actual_sha256 = _read_hocr_chunks(body, content_length, max_page_bytes)
+        if expected_sha256 and expected_sha256 != actual_sha256:
+            raise StreamIndexError('hOCR SHA-256 does not match the inventory')
+        return data, actual_sha256
+    finally:
+        body.close()
+
+
 def _read_hocr(s3_client, row, retries, backoff_seconds, sleep_fn, max_page_bytes):
     bucket = str(row.get('s3_bucket') or '').strip()
     key = str(row.get('s3_key') or '').strip()
@@ -393,35 +447,9 @@ def _read_hocr(s3_client, row, retries, backoff_seconds, sleep_fn, max_page_byte
 
     def get_and_stream():
         response = s3_client.get_object(Bucket=bucket, Key=key, VersionId=version_id)
-        body = response['Body']
-        try:
-            returned_version = str(response.get('VersionId') or '')
-            if returned_version != version_id:
-                raise StreamIndexError('S3 returned a different object version')
-            returned_etag = str(response.get('ETag') or '')
-            if expected_etag and returned_etag != expected_etag:
-                raise StreamIndexError('S3 ETag does not match the inventory')
-            content_length = response.get('ContentLength')
-            if expected_size is not None and content_length is not None and int(expected_size) != int(content_length):
-                raise StreamIndexError('S3 object size does not match the inventory')
-            chunks = bytearray()
-            digest = hashlib.sha256()
-            while True:
-                chunk = body.read(min(64 * 1024, max_page_bytes + 1 - len(chunks)))
-                if not chunk:
-                    break
-                chunks.extend(chunk)
-                digest.update(chunk)
-                if len(chunks) > max_page_bytes:
-                    raise StreamIndexError(f'hOCR page exceeds {max_page_bytes} bytes')
-            if content_length is not None and len(chunks) != int(content_length):
-                raise StreamIndexError('S3 response length differs from ContentLength')
-            actual_sha256 = digest.hexdigest()
-            if expected_sha256 and expected_sha256 != actual_sha256:
-                raise StreamIndexError('hOCR SHA-256 does not match the inventory')
-            return bytes(chunks), actual_sha256
-        finally:
-            body.close()
+        return _consume_hocr_response(
+            response, version_id, expected_etag, expected_size, expected_sha256, max_page_bytes
+        )
 
     return _retry(get_and_stream, retries, backoff_seconds, sleep_fn)
 
@@ -544,6 +572,68 @@ def _error_text(error):
     return (str(error).strip() or type(error).__name__)[:500]
 
 
+def _collect_stream_row(
+    row_number, row, s3_client, corpus_id, retries, backoff_seconds, sleep_fn, max_page_bytes, dry_run
+):
+    page_id = row['_stream_page_id']
+    if row['_stream_withdrawn']:
+        return None, None, (row_number, page_id, 'withdrawn')
+    if row['_stream_access'] != 'public':
+        return None, None, (row_number, page_id, 'skipped')
+    try:
+        data, sha256 = _read_hocr(s3_client, row, retries, backoff_seconds, sleep_fn, max_page_bytes)
+        hocr = validate_streamed_hocr(data)
+        document = _build_document(row, corpus_id, sha256, hocr)
+    except Exception as error:
+        return (row_number, 'failed', _error_text(error)), None, None
+    if dry_run:
+        return (row_number, 'validated', None), None, None
+    return None, (row_number, document), None
+
+
+def _collect_stream_rows(rows, s3_client, corpus_id, retries, backoff_seconds, sleep_fn, max_page_bytes, dry_run):
+    statuses, documents, deletions = [], [], []
+    for row_number, row in rows:
+        status, document, deletion = _collect_stream_row(
+            row_number, row, s3_client, corpus_id, retries, backoff_seconds, sleep_fn, max_page_bytes, dry_run
+        )
+        if status:
+            statuses.append(status)
+        if document:
+            documents.append(document)
+        if deletion:
+            deletions.append(deletion)
+    return statuses, documents, deletions
+
+
+def _send_deletions(deletions, statuses, solr_client, batch_size, retries, backoff_seconds, sleep_fn):
+    for start in range(0, len(deletions), batch_size):
+        deletion_batch = deletions[start : start + batch_size]
+        page_ids = [entry[1] for entry in deletion_batch]
+        try:
+            _retry(lambda page_ids=page_ids: solr_client.delete_ids(page_ids), retries, backoff_seconds, sleep_fn)
+            statuses.extend((row_number, status, None) for row_number, _, status in deletion_batch)
+        except Exception as error:
+            failure = _error_text(error)
+            statuses.extend((row_number, 'failed', failure) for row_number, _, _ in deletion_batch)
+
+
+def _send_documents(documents, statuses, solr_client, batch_size, retries, backoff_seconds, sleep_fn):
+    for start in range(0, len(documents), batch_size):
+        document_batch = documents[start : start + batch_size]
+        try:
+            _retry(
+                lambda document_batch=document_batch: solr_client.add_documents([entry[1] for entry in document_batch]),
+                retries,
+                backoff_seconds,
+                sleep_fn,
+            )
+            statuses.extend((row_number, 'indexed', None) for row_number, _ in document_batch)
+        except Exception as error:
+            failure = _error_text(error)
+            statuses.extend((row_number, 'failed', failure) for row_number, _ in document_batch)
+
+
 def _process_rows(
     rows,
     journal,
@@ -557,66 +647,14 @@ def _process_rows(
     max_page_bytes,
     dry_run,
 ):
-    statuses = []
-    documents = []
-    deletions = []
-    for row_number, row in rows:
-        page_id = row['_stream_page_id']
-        if row['_stream_withdrawn']:
-            deletions.append((row_number, page_id, 'withdrawn'))
-            continue
-        if row['_stream_access'] != 'public':
-            deletions.append((row_number, page_id, 'skipped'))
-            continue
-        try:
-            data, sha256 = _read_hocr(s3_client, row, retries, backoff_seconds, sleep_fn, max_page_bytes)
-            hocr = validate_streamed_hocr(data)
-            document = _build_document(row, corpus_id, sha256, hocr)
-            if dry_run:
-                statuses.append((row_number, 'validated', None))
-            else:
-                documents.append((row_number, document))
-        except Exception as error:
-            statuses.append((row_number, 'failed', _error_text(error)))
-
+    statuses, documents, deletions = _collect_stream_rows(
+        rows, s3_client, corpus_id, retries, backoff_seconds, sleep_fn, max_page_bytes, dry_run
+    )
     if dry_run:
         statuses.extend((row_number, status, None) for row_number, _, status in deletions)
-        journal.save_statuses(statuses)
-        return
-
-    for start in range(0, len(deletions), batch_size):
-        deletion_batch = deletions[start : start + batch_size]
-        if deletion_batch:
-            page_ids = [entry[1] for entry in deletion_batch]
-            try:
-                _retry(
-                    lambda page_ids=page_ids: solr_client.delete_ids(page_ids),
-                    retries,
-                    backoff_seconds,
-                    sleep_fn,
-                )
-                statuses.extend((row_number, status, None) for row_number, _, status in deletion_batch)
-            except Exception as error:
-                failure = _error_text(error)
-                statuses.extend((row_number, 'failed', failure) for row_number, _, _ in deletion_batch)
-
-    for start in range(0, len(documents), batch_size):
-        document_batch = documents[start : start + batch_size]
-        if document_batch:
-            try:
-                _retry(
-                    lambda document_batch=document_batch: solr_client.add_documents(
-                        [entry[1] for entry in document_batch]
-                    ),
-                    retries,
-                    backoff_seconds,
-                    sleep_fn,
-                )
-                statuses.extend((row_number, 'indexed', None) for row_number, _ in document_batch)
-            except Exception as error:
-                failure = _error_text(error)
-                statuses.extend((row_number, 'failed', failure) for row_number, _ in document_batch)
-
+    else:
+        _send_deletions(deletions, statuses, solr_client, batch_size, retries, backoff_seconds, sleep_fn)
+        _send_documents(documents, statuses, solr_client, batch_size, retries, backoff_seconds, sleep_fn)
     journal.save_statuses(statuses)
 
 
@@ -658,27 +696,9 @@ def _reconcile_solr(journal, solr_client, corpus_id, batch_size, retries, backof
         cursor = next_cursor
 
 
-def index_inventory(
-    inventory,
-    s3_client,
-    solr_client,
-    journal_path,
-    corpus_id,
-    batch_size=DEFAULT_BATCH_SIZE,
-    retries=3,
-    backoff_seconds=0.5,
-    max_page_bytes=DEFAULT_MAX_PAGE_BYTES,
-    dry_run=False,
-    retry_failed=False,
-    inventory_version_id=None,
-    sleep_fn=time.sleep,
+def _validate_index_options(
+    corpus_id, batch_size, retries, backoff_seconds, max_page_bytes, dry_run, solr_client, s3_client
 ):
-    """Validate and stream one inventory to Solr without creating local OCR files.
-
-    The journal contains page IDs and statuses only. Reusing it requires the same
-    inventory contents, corpus, and dry-run mode; use a fresh journal for a new
-    snapshot. Failed pages may be retried with ``retry_failed=True``.
-    """
     if not re.fullmatch(r'[a-z0-9-]{1,64}', str(corpus_id)):
         raise ValueError('invalid corpus identifier')
     if type(batch_size) is not int or not 1 <= batch_size <= MAX_BATCH_SIZE:
@@ -689,17 +709,17 @@ def index_inventory(
         raise ValueError('backoff seconds must be 0–30')
     if type(max_page_bytes) is not int or not 1 <= max_page_bytes <= MAX_PAGE_BYTES:
         raise ValueError(f'max page bytes must be 1–{MAX_PAGE_BYTES}')
-    if dry_run and solr_client is not None:
-        # Accepting a client is harmless, but never call it on the dry-run path.
-        pass
-    elif not dry_run and solr_client is None:
+    if not dry_run and solr_client is None:
         raise ValueError('a Solr client is required unless --dry-run is set')
     if s3_client is None:
         raise ValueError('an S3 client is required')
 
+
+def _create_journal(inventory, s3_client, journal_path, corpus_id, dry_run, inventory_version_id):
+    temp_db = None
     journal = None
+    initialized = False
     try:
-        temp_db = None
         journal_file = Path(journal_path)
         journal_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         previous_umask = os.umask(0o077)
@@ -726,74 +746,140 @@ def index_inventory(
         journal = RunJournal(journal_path, corpus_id, inventory_sha256, page_count, dry_run, temp_db)
         temp_db = None
         journal.db.execute('DROP TABLE IF EXISTS temp.ocr010_input')
+        initialized = True
+        return journal, inventory_sha256, page_count
+    finally:
+        if not initialized:
+            if journal:
+                journal.close()
+            elif temp_db is not None:
+                temp_db.close()
 
-        pending = []
-        row_number = 0
-        for line_number, raw_line in enumerate(_inventory_lines(inventory, s3_client, inventory_version_id), 1):
-            if isinstance(raw_line, str):
-                raw_line = raw_line.encode('utf-8')
-            row = _parse_row(raw_line, line_number, corpus_id)
-            if row is None:
-                continue
-            row_number += 1
-            status = journal.page_status(row_number)
-            if status is not None and not (retry_failed and status == 'failed'):
-                continue
-            pending.append((row_number, row))
-            if len(pending) >= batch_size:
-                _process_rows(
-                    pending,
-                    journal,
-                    s3_client,
-                    solr_client,
-                    corpus_id,
-                    batch_size,
-                    retries,
-                    backoff_seconds,
-                    sleep_fn,
-                    max_page_bytes,
-                    dry_run,
-                )
-                pending = []
-        if pending:
-            _process_rows(
-                pending,
-                journal,
-                s3_client,
-                solr_client,
-                corpus_id,
-                batch_size,
-                retries,
-                backoff_seconds,
-                sleep_fn,
-                max_page_bytes,
-                dry_run,
-            )
 
-        unresolved = journal.db.execute('SELECT COUNT(*) FROM ocr010_pages WHERE status IS NULL').fetchone()[0]
-        journal.set_meta(source_complete='1' if unresolved == 0 else '0')
-        reconcile_complete = True
-        if not dry_run:
-            reconcile_complete = _reconcile_solr(
-                journal, solr_client, corpus_id, batch_size, retries, backoff_seconds, sleep_fn
-            )
-        counts = journal.counts()
-        counts.update(
-            {
-                'corpus_id': corpus_id,
-                'inventory_sha256': inventory_sha256,
-                'total_pages': page_count,
-                'dry_run': bool(dry_run),
-                'complete': unresolved == 0 and reconcile_complete,
-                'journal': str(Path(journal_path)),
-            }
+def _pending_batches(inventory, s3_client, journal, options):
+    pending = []
+    row_number = 0
+    lines = _inventory_lines(inventory, s3_client, options.inventory_version_id)
+    for line_number, raw_line in enumerate(lines, 1):
+        if isinstance(raw_line, str):
+            raw_line = raw_line.encode('utf-8')
+        row = _parse_row(raw_line, line_number, options.corpus_id)
+        if row is None:
+            continue
+        row_number += 1
+        status = journal.page_status(row_number)
+        if status is not None and not (options.retry_failed and status == 'failed'):
+            continue
+        pending.append((row_number, row))
+        if len(pending) >= options.batch_size:
+            yield pending
+            pending = []
+    if pending:
+        yield pending
+
+
+def _process_pending_pages(inventory, s3_client, solr_client, journal, options):
+    batches = _pending_batches(inventory, s3_client, journal, options)
+    for pending in batches:
+        _process_rows(
+            pending,
+            journal,
+            s3_client,
+            solr_client,
+            options.corpus_id,
+            options.batch_size,
+            options.retries,
+            options.backoff_seconds,
+            options.sleep_fn,
+            options.max_page_bytes,
+            options.dry_run,
         )
-        return counts
+
+
+def _finish_index_run(journal, solr_client, options, inventory_sha256, page_count, journal_path):
+    unresolved = journal.db.execute('SELECT COUNT(*) FROM ocr010_pages WHERE status IS NULL').fetchone()[0]
+    journal.set_meta(source_complete='1' if unresolved == 0 else '0')
+    reconcile_complete = (
+        True
+        if options.dry_run
+        else _reconcile_solr(
+            journal,
+            solr_client,
+            options.corpus_id,
+            options.batch_size,
+            options.retries,
+            options.backoff_seconds,
+            options.sleep_fn,
+        )
+    )
+    counts = journal.counts()
+    counts.update(
+        {
+            'corpus_id': options.corpus_id,
+            'inventory_sha256': inventory_sha256,
+            'total_pages': page_count,
+            'dry_run': bool(options.dry_run),
+            'complete': unresolved == 0 and reconcile_complete,
+            'journal': str(Path(journal_path)),
+        }
+    )
+    return counts
+
+
+def _run_index_inventory(inventory, s3_client, solr_client, journal_path, options):
+    journal = None
+    try:
+        journal, inventory_sha256, page_count = _create_journal(
+            inventory,
+            s3_client,
+            journal_path,
+            options.corpus_id,
+            options.dry_run,
+            options.inventory_version_id,
+        )
+        _process_pending_pages(inventory, s3_client, solr_client, journal, options)
+        return _finish_index_run(journal, solr_client, options, inventory_sha256, page_count, journal_path)
     finally:
         if journal:
             journal.close()
-        elif 'temp_db' in locals() and temp_db is not None:
-            temp_db.close()
+
+
+def index_inventory(
+    inventory,
+    s3_client,
+    solr_client,
+    journal_path,
+    corpus_id,
+    batch_size=DEFAULT_BATCH_SIZE,
+    retries=3,
+    backoff_seconds=0.5,
+    max_page_bytes=DEFAULT_MAX_PAGE_BYTES,
+    dry_run=False,
+    retry_failed=False,
+    inventory_version_id=None,
+    sleep_fn=time.sleep,
+):
+    """Validate and stream one inventory to Solr without creating local OCR files.
+
+    The journal contains page IDs and statuses only. Reusing it requires the same
+    inventory contents, corpus, and dry-run mode; use a fresh journal for a new
+    snapshot. Failed pages may be retried with ``retry_failed=True``.
+    """
+    _validate_index_options(
+        corpus_id, batch_size, retries, backoff_seconds, max_page_bytes, dry_run, solr_client, s3_client
+    )
+    options = IndexOptions(
+        corpus_id,
+        batch_size,
+        retries,
+        backoff_seconds,
+        max_page_bytes,
+        dry_run,
+        retry_failed,
+        inventory_version_id,
+        sleep_fn,
+    )
+    return _run_index_inventory(inventory, s3_client, solr_client, journal_path, options)
 
 
 def main(argv=None):
