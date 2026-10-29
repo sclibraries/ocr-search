@@ -1,9 +1,11 @@
 """Streaming indexer acceptance against LocalStack S3 and a disposable Solr core."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from urllib.error import HTTPError
@@ -359,6 +361,99 @@ class StreamingIndexTests(unittest.TestCase):
             {doc['canvas_id'] for doc in self.documents()},
             {first['canvas_id'], second['canvas_id']},
         )
+
+
+class LocalStreamTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.body = synthetic_hocr('characterized')
+        self.version_id = 'synthetic-version-1'
+        self.etag = '"synthetic-etag"'
+        self.object_body = io.BytesIO(self.body)
+        self.s3 = LocalS3Object(self.object_body, self.version_id, self.etag)
+        self.row = {
+            'schema_version': 1,
+            'file_id': 'synthetic-file-1',
+            'page_id': 'synthetic-page-1',
+            'item_id': 'synthetic-item',
+            'page_number': 1,
+            'canvas_id': 'https://example.test/canvas/synthetic/1',
+            'page_label': 'Synthetic page 1',
+            'access': 'public',
+            'collection_ancestry': [['synthetic-collection', 'synthetic-item']],
+            's3_bucket': 'synthetic-bucket',
+            's3_key': 'synthetic/page-1.hocr',
+            's3_version_id': self.version_id,
+            's3_etag': self.etag,
+            's3_size': len(self.body),
+            'sha256': hashlib.sha256(self.body).hexdigest(),
+        }
+
+    def run_dry_index(self, name):
+        inventory = self.root / f'{name}.jsonl'
+        inventory.write_text(json.dumps(self.row) + '\n')
+        return index_inventory(
+            inventory,
+            self.s3,
+            UnusedSolr(),
+            self.root / f'{name}.sqlite',
+            'synthetic-corpus',
+            retries=0,
+            backoff_seconds=0,
+            dry_run=True,
+        )
+
+    def test_dry_run_reads_the_exact_object_version_and_checkpoints_validation(self):
+        result = self.run_dry_index('valid')
+
+        self.assertEqual((result['validated'], result['indexed'], result['failed']), (1, 0, 0))
+        self.assertTrue(result['complete'])
+        self.assertEqual(
+            self.s3.calls,
+            [{'Bucket': 'synthetic-bucket', 'Key': 'synthetic/page-1.hocr', 'VersionId': self.version_id}],
+        )
+        self.assertTrue(self.object_body.closed)
+        with sqlite3.connect(result['journal']) as journal:
+            status = journal.execute('SELECT status FROM ocr010_pages').fetchone()[0]
+        self.assertEqual(status, 'validated')
+
+    def test_dry_run_records_checksum_mismatch_as_a_page_failure(self):
+        self.row['sha256'] = '0' * 64
+
+        result = self.run_dry_index('bad-checksum')
+
+        self.assertEqual((result['validated'], result['failed']), (0, 1))
+        self.assertTrue(self.object_body.closed)
+        with sqlite3.connect(result['journal']) as journal:
+            status = journal.execute('SELECT status FROM ocr010_pages').fetchone()[0]
+        self.assertEqual(status, 'failed')
+
+
+class LocalS3Object:
+    def __init__(self, body, version_id, etag):
+        self.body = body
+        self.version_id = version_id
+        self.etag = etag
+        self.calls = []
+
+    def get_object(self, **kwargs):
+        self.calls.append(kwargs)
+        return {
+            'Body': self.body,
+            'VersionId': self.version_id,
+            'ETag': self.etag,
+            'ContentLength': self.body.getbuffer().nbytes,
+        }
+
+
+class UnusedSolr:
+    def add_documents(self, _):
+        raise AssertionError('dry-run must not add Solr documents')
+
+    def delete_ids(self, _):
+        raise AssertionError('dry-run must not delete Solr documents')
 
 
 class RetryPolicyTests(unittest.TestCase):
