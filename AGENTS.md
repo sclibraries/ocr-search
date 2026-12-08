@@ -15,20 +15,22 @@ here only.
 
 From the repository root:
 
-Install `uv` first, then install the pinned linter dependencies once:
+Linting uses Homebrew Ruby 4.0 with Bundler 4.1; RuboCop analyzes the code as Ruby 2.6. Ruby
+tests use macOS Ruby 2.6 (`/usr/bin/ruby`). Install `uv` first, then install the pinned linter
+dependencies once:
 
 ```sh
 uv sync
-BUNDLE_GEMFILE=tools/rubocop/Gemfile bundle install
+BUNDLE_GEMFILE=tools/rubocop/Gemfile /opt/homebrew/bin/bundle _4.1.0_ install
 ```
 
 ```sh
 uv run ruff check indexer/ discovery/ solr/
 uv run ruff format --check indexer/ discovery/ solr/
-BUNDLE_GEMFILE=tools/rubocop/Gemfile bundle exec rubocop lib/ public/ test/
-ruby test/catalog_test.rb
-ruby test/search_client_test.rb
-ruby test/controller_test.rb
+BUNDLE_GEMFILE=tools/rubocop/Gemfile /opt/homebrew/bin/bundle _4.1.0_ exec rubocop lib/ public/ test/
+/usr/bin/ruby test/catalog_test.rb
+/usr/bin/ruby test/search_client_test.rb
+/usr/bin/ruby test/controller_test.rb
 node --test test/highlights.test.cjs
 python3 -m unittest discover -s indexer -p 'test_index.py'
 python3 -m unittest discover -s indexer -p 'test_stream.py'

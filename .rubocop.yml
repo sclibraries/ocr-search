@@ -1,4 +1,5 @@
 AllCops:
+  NewCops: disable
   # Local Ruby 2.6 syntax also runs on ArchivesSpace 4.2's JRuby 9.4.9.
   TargetRubyVersion: 2.6
 

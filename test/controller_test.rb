@@ -228,7 +228,8 @@ class OcrSearchControllerTest < Minitest::Test
       controller.show
       html = controller.render_view('show')
 
-      assert_equal ['demo-c'], (api.item_requests.map { |request| request.fetch(:id) })
+      item_ids = api.item_requests.map { |request| request.fetch(:id) }
+      assert_equal ['demo-c'], item_ids
       assert_equal 'demo-c', api.search_requests.fetch(0).fetch(:params)['item']
       assert_includes html, 'Synthetic issue C'
       assert_includes html, 'Example Review'
