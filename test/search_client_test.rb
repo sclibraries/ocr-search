@@ -41,6 +41,19 @@ class SearchClientTest < Minitest::Test
                  }, URI.decode_www_form(uri.query).to_h)
   end
 
+  def test_item_uri_rejects_other_paths_and_drops_empty_paging_values
+    assert_raises(IOError) do
+      OcrPilot::SearchClient.item_uri('http://localhost/api/ocr/items', 'demo-3')
+    end
+
+    uri = OcrPilot::SearchClient.item_uri('http://localhost/api/ocr/search', 'demo-3', {
+                                            'pages_page' => nil, 'pages_per_page' => '',
+                                            'canvas' => 'https://example.org/canvas/demo-3/1'
+                                          })
+
+    assert_equal({ 'canvas' => 'https://example.org/canvas/demo-3/1' }, URI.decode_www_form(uri.query).to_h)
+  end
+
   def test_search_query_and_item_are_encoded
     uri = OcrPilot::SearchClient.uri('http://localhost/api/ocr/search', { 'q' => '"two words"', 'item' => 'demo-3' })
     query = URI.decode_www_form(uri.query).to_h
