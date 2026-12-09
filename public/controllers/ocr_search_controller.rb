@@ -11,39 +11,8 @@ class OcrSearchController < ApplicationController
                 :trim_trailing_excerpt_periods
 
   def index
-    @page_title = 'Search digitized newspapers'
-    @query = params[:q].to_s.strip
-    @catalog = OcrPilot::Catalog::DATA
-    @filters = request_filters
-    @item_id = @filters['item'].to_s
-    @sort = params[:sort].to_s.empty? ? 'relevance' : params[:sort].to_s
-    @page_number = params.fetch(:page, '1').to_s
-    @per_page = 10
-    @facets = { 'series' => [], 'decade' => [] }
-    @results = nil
-    raise ArgumentError unless @page_number.match?(/\A[0-9]+\z/) && (1..200).cover?(@page_number.to_i)
-    raise ArgumentError unless @item_id.empty? || ITEM_ID.match?(@item_id)
-    return if @query.empty?
-    raise ArgumentError unless @query.length <= 200
-
-    response = OcrPilot::SearchClient.get(ENV.fetch('OCR_SEARCH_API_URL', ''), search_parameters)
-    return unless accept_response(response)
-
-    data = JSON.parse(response.body)
-    @filters = normalize_filters(data.fetch('filters', @filters))
-    @item_id = @filters['item'].to_s
-    @sort = data.fetch('sort', @sort).to_s
-    @page_number = data.fetch('page', @page_number).to_s
-    @per_page = Integer(data.fetch('per_page', @per_page))
-    @total_items = Integer(data.fetch('total_items'))
-    @matching_pages = Integer(data.fetch('matching_pages'))
-    @partial = data.fetch('partial', false)
-    facets = data.fetch('facets', @facets)
-    results = data.fetch('results')
-    raise IOError unless facets.is_a?(Hash) && results.is_a?(Array)
-
-    @facets = facets
-    @results = results
+    initialize_search
+    perform_search
   rescue ArgumentError
     if !@item_id.to_s.empty? && !ITEM_ID.match?(@item_id)
       @filters['item'] = nil
@@ -62,79 +31,15 @@ class OcrSearchController < ApplicationController
   end
 
   def show
-    @item_id = params[:item].to_s
-    @query = params[:q].to_s.strip
-    @page_title = 'Search digitized newspapers'
-    @filters = request_filters
-    @filters['item'] = @item_id
-    @sort = params[:sort].to_s.empty? ? 'relevance' : params[:sort].to_s
-    @page_number = params.fetch(:page, '1').to_s
-    @item_context_query = item_context_query
-    @per_page = 25
-    @item = nil
-    @pages = []
-    @matching_pages = []
-    @selected_page = nil
-    @selected = nil
-    @jump_missed = false
-    @requested_page_number = params[:page_number].to_s
-    requested_page_number = positive_integer(@requested_page_number, maximum: 2_147_483_647)
-    @missed_page_number = positive_integer(params[:missed])
-    @catalog_page = nil
+    requested_page_number = initialize_item_page
+    response = item_response
+    return handle_item_error_response(response) unless response.code == '200'
 
-    raise KeyError unless ITEM_ID.match?(@item_id)
-    raise ArgumentError unless @query.length <= 200
-    raise ArgumentError unless @requested_page_number.empty? || requested_page_number
+    load_item_response(response)
+    return redirect_to_requested_page(requested_page_number) if requested_page_number
 
-    @requested_page_number = requested_page_number.to_s if requested_page_number
-
-    response = OcrPilot::SearchClient.get_item(
-      ENV.fetch('OCR_SEARCH_API_URL', ''), @item_id, item_page_parameters
-    )
-    unless response.code == '200'
-      return render(:show, status: :not_found) if response.code == '404'
-
-      @error = error_message(response.code)
-      return
-    end
-
-    @item = JSON.parse(response.body)
-    raise IOError unless @item.fetch('item_id') == @item_id
-
-    @pages = @item.fetch('pages')
-    raise IOError unless @pages.is_a?(Array)
-
-    @page_count = Integer(@item.fetch('page_count'))
-    @pages_per_page = Integer(@item.fetch('pages_per_page', 50))
-    @pages_page = Integer(@item.fetch('pages_page', params.fetch(:pages_page, '1')))
-    @pages_total_pages = Integer(@item.fetch('pages_total_pages', (@page_count.to_f / @pages_per_page).ceil))
-    @jump_missed = @item.fetch('jump_missed', false) == true
-    if requested_page_number
-      jump_page = if @jump_missed
-                    @pages.last
-                  else
-                    @pages.find { |page| Integer(page.fetch('page_number')) >= requested_page_number }
-                  end
-      raise IOError unless jump_page
-      return redirect_to(page_url(jump_page, missed: @requested_page_number)) if @jump_missed
-
-      return redirect_to(page_url(jump_page))
-    end
-    @selected = @item['selected']
-    if @selected
-      raise IOError unless @selected.is_a?(Hash) && @selected['canvas_id']
-
-      @selected_page = @pages.find { |page| page['canvas_id'] == @selected['canvas_id'] }
-      raise IOError unless @selected_page
-    end
-    raise KeyError if !params[:canvas].to_s.empty? && !@selected_page
-
-    @page_title = @item.fetch('title', 'Search digitized newspapers')
-    @catalog_page = catalog_page_for(@item_id, @selected_page) if @selected_page
-    @highlight_data = { snippets: [] }
-    load_item_matches unless @query.empty?
-    match = page_match(@selected_page['canvas_id']) if @selected_page
-    @highlight_data = { snippets: match ? Array(match['snippets']) : [], partial: @partial } if @selected_page
+    load_selected_page
+    render_item_page
   rescue KeyError
     @item = nil
     @selected_page = nil
@@ -199,6 +104,183 @@ class OcrSearchController < ApplicationController
 
   private
 
+  def initialize_search
+    initialize_search_display
+    initialize_search_request
+    initialize_search_results
+  end
+
+  def initialize_search_display
+    @page_title = 'Search digitized newspapers'
+    @query = params[:q].to_s.strip
+    @catalog = OcrPilot::Catalog::DATA
+  end
+
+  def initialize_search_request
+    @filters = request_filters
+    @item_id = @filters['item'].to_s
+    @sort = params[:sort].to_s.empty? ? 'relevance' : params[:sort].to_s
+    @page_number = params.fetch(:page, '1').to_s
+  end
+
+  def initialize_search_results
+    @per_page = 10
+    @facets = { 'series' => [], 'decade' => [] }
+    @results = nil
+  end
+
+  def perform_search
+    validate_search_filters
+    return if @query.empty?
+    raise ArgumentError unless @query.length <= 200
+
+    response = OcrPilot::SearchClient.get(ENV.fetch('OCR_SEARCH_API_URL', ''), search_parameters)
+    return unless accept_response(response)
+
+    load_search_results(response)
+  end
+
+  def validate_search_filters
+    raise ArgumentError unless @page_number.match?(/\A[0-9]+\z/) && (1..200).cover?(@page_number.to_i)
+    raise ArgumentError unless @item_id.empty? || ITEM_ID.match?(@item_id)
+  end
+
+  def load_search_results(response)
+    data = JSON.parse(response.body)
+    @filters = normalize_filters(data.fetch('filters', @filters))
+    @item_id = @filters['item'].to_s
+    @sort = data.fetch('sort', @sort).to_s
+    @page_number = data.fetch('page', @page_number).to_s
+    load_search_totals(data)
+    load_search_result_rows(data)
+  end
+
+  def load_search_totals(data)
+    @per_page = Integer(data.fetch('per_page', @per_page))
+    @total_items = Integer(data.fetch('total_items'))
+    @matching_pages = Integer(data.fetch('matching_pages'))
+    @partial = data.fetch('partial', false)
+  end
+
+  def load_search_result_rows(data)
+    facets = data.fetch('facets', @facets)
+    results = data.fetch('results')
+    raise IOError unless facets.is_a?(Hash) && results.is_a?(Array)
+
+    @facets = facets
+    @results = results
+  end
+
+  def initialize_item_page
+    initialize_item_identity
+    initialize_item_search_context
+    initialize_item_response_state
+    requested_page_number = initialize_item_jump_state
+    validate_item_request(requested_page_number)
+    requested_page_number
+  end
+
+  def initialize_item_identity
+    @item_id = params[:item].to_s
+    @query = params[:q].to_s.strip
+    @page_title = 'Search digitized newspapers'
+    @filters = request_filters
+    @filters['item'] = @item_id
+  end
+
+  def initialize_item_search_context
+    @sort = params[:sort].to_s.empty? ? 'relevance' : params[:sort].to_s
+    @page_number = params.fetch(:page, '1').to_s
+    @item_context_query = item_context_query
+    @per_page = 25
+  end
+
+  def initialize_item_response_state
+    @item = nil
+    @pages = []
+    @matching_pages = []
+    @selected_page = nil
+    @selected = nil
+    @jump_missed = false
+  end
+
+  def initialize_item_jump_state
+    @requested_page_number = params[:page_number].to_s
+    requested_page_number = positive_integer(@requested_page_number, maximum: 2_147_483_647)
+    @missed_page_number = positive_integer(params[:missed])
+    @catalog_page = nil
+    requested_page_number
+  end
+
+  def validate_item_request(requested_page_number)
+    raise KeyError unless ITEM_ID.match?(@item_id)
+    raise ArgumentError unless @query.length <= 200
+    raise ArgumentError unless @requested_page_number.empty? || requested_page_number
+
+    @requested_page_number = requested_page_number.to_s if requested_page_number
+  end
+
+  def handle_item_error_response(response)
+    return render(:show, status: :not_found) if response.code == '404'
+
+    @error = error_message(response.code)
+    nil
+  end
+
+  def load_item_response(response)
+    @item = JSON.parse(response.body)
+    raise IOError unless @item.fetch('item_id') == @item_id
+
+    @pages = @item.fetch('pages')
+    raise IOError unless @pages.is_a?(Array)
+
+    load_item_page_metadata
+  end
+
+  def load_item_page_metadata
+    @page_count = Integer(@item.fetch('page_count'))
+    @pages_per_page = Integer(@item.fetch('pages_per_page', 50))
+    @pages_page = Integer(@item.fetch('pages_page', params.fetch(:pages_page, '1')))
+    @pages_total_pages = Integer(@item.fetch('pages_total_pages', (@page_count.to_f / @pages_per_page).ceil))
+    @jump_missed = @item.fetch('jump_missed', false) == true
+  end
+
+  def redirect_to_requested_page(requested_page_number)
+    jump_page = requested_jump_page(requested_page_number)
+    raise IOError unless jump_page
+    return redirect_to(page_url(jump_page, missed: @requested_page_number)) if @jump_missed
+
+    redirect_to(page_url(jump_page))
+  end
+
+  def requested_jump_page(requested_page_number)
+    return @pages.last if @jump_missed
+
+    @pages.find { |page| Integer(page.fetch('page_number')) >= requested_page_number }
+  end
+
+  def load_selected_page
+    @selected = @item['selected']
+    load_selected_record if @selected
+    raise KeyError if !params[:canvas].to_s.empty? && !@selected_page
+  end
+
+  def load_selected_record
+    raise IOError unless @selected.is_a?(Hash) && @selected['canvas_id']
+
+    @selected_page = @pages.find { |page| page['canvas_id'] == @selected['canvas_id'] }
+    raise IOError unless @selected_page
+  end
+
+  def render_item_page
+    @page_title = @item.fetch('title', 'Search digitized newspapers')
+    @catalog_page = catalog_page_for(@item_id, @selected_page) if @selected_page
+    @highlight_data = { snippets: [] }
+    load_item_matches unless @query.empty?
+    match = page_match(@selected_page['canvas_id']) if @selected_page
+    @highlight_data = { snippets: match ? Array(match['snippets']) : [], partial: @partial } if @selected_page
+  end
+
   def request_filters
     {
       'series' => nonblank(params[:series]),
@@ -225,27 +307,40 @@ class OcrSearchController < ApplicationController
   end
 
   def item_page_parameters
-    parameters = { 'pages_per_page' => '50' }
-    if !params[:canvas].to_s.empty?
-      parameters['canvas'] = params[:canvas].to_s
-    elsif !params[:page_number].to_s.empty?
-      parameters['page_number'] = params[:page_number].to_s
-    else
-      parameters['pages_page'] = params[:pages_page].to_s.empty? ? '1' : params[:pages_page].to_s
-    end
-    parameters
+    { 'pages_per_page' => '50' }.merge(item_page_selection_parameter)
+  end
+
+  def item_page_selection_parameter
+    canvas = params[:canvas].to_s
+    page_number = params[:page_number].to_s
+    return { 'canvas' => canvas } unless canvas.empty?
+    return { 'page_number' => page_number } unless page_number.empty?
+
+    pages_page = params[:pages_page].to_s
+    { 'pages_page' => pages_page.empty? ? '1' : pages_page }
   end
 
   def item_context_query
     query = { 'q' => @query }
-    %w[series year_from year_to collection].each do |key|
-      query[key] = @filters[key] if @filters && @filters[key]
-    end
+    query.merge!(item_context_filters)
     query['sort'] = @sort if @sort && @sort != 'relevance'
-    query['page'] = @page_number if @filters && @filters['item'] && @page_number && @page_number != '1'
-    query['per_page'] = '25' if @filters && @filters['item']
+    query.merge!(item_context_pagination)
     query.delete_if { |_key, value| value.nil? || value.to_s.empty? }
     query
+  end
+
+  def item_context_filters
+    %w[series year_from year_to collection].each_with_object({}) do |key, filters|
+      filters[key] = @filters[key] if @filters && @filters[key]
+    end
+  end
+
+  def item_context_pagination
+    return {} unless @filters && @filters['item']
+
+    pagination = { 'per_page' => '25' }
+    pagination['page'] = @page_number if @page_number && @page_number != '1'
+    pagination
   end
 
   def accept_response(response)
@@ -291,25 +386,26 @@ class OcrSearchController < ApplicationController
     nil
   end
 
+  def item_response
+    OcrPilot::SearchClient.get_item(ENV.fetch('OCR_SEARCH_API_URL', ''), @item_id, item_page_parameters)
+  end
+
   def load_item_matches
-    response = OcrPilot::SearchClient.get(ENV.fetch('OCR_SEARCH_API_URL', ''), {
-                                            'q' => @query,
-                                            'item' => @item_id,
-                                            'sort' => params[:sort].to_s.empty? ? 'relevance' : params[:sort].to_s,
-                                            'page' => params.fetch(:page, '1').to_s,
-                                            'per_page' => '25',
-                                            'series' => nonblank(params[:series]),
-                                            'year_from' => nonblank(params[:year_from]),
-                                            'year_to' => nonblank(params[:year_to]),
-                                            'collection' => nonblank(params[:collection])
-                                          })
-    unless response.code == '200'
-      @error = error_message(response.code)
-      return
-    end
+    response = OcrPilot::SearchClient.get(ENV.fetch('OCR_SEARCH_API_URL', ''), item_match_parameters)
+    return unless accept_response(response)
 
     data = JSON.parse(response.body)
     @partial = data.fetch('partial', false)
+    assign_matching_pages(data)
+  end
+
+  def item_match_parameters
+    parameters = search_parameters
+    parameters['per_page'] = '25'
+    parameters
+  end
+
+  def assign_matching_pages(data)
     result = Array(data.fetch('results')).find { |row| row['item_id'] == @item_id }
     @matching_pages = result ? Array(result.fetch('pages')) : []
   end
