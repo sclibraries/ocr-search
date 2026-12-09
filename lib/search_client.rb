@@ -22,12 +22,27 @@ module OcrPilot
     end
 
     def self.item_uri(endpoint, id, parameters = {})
-      raise ArgumentError, 'Invalid item identifier' unless ITEM_ID.match?(id.to_s)
+      validate_item_id(id)
 
       uri = search_endpoint(endpoint)
+      set_item_path(uri, id)
+      uri.query = item_query(parameters)
+      uri
+    end
+
+    def self.validate_item_id(id)
+      raise ArgumentError, 'Invalid item identifier' unless ITEM_ID.match?(id.to_s)
+    end
+    private_class_method :validate_item_id
+
+    def self.set_item_path(uri, id)
       raise IOError, 'Search endpoint must end in /search' unless uri.path.match?(%r{/search\z})
 
       uri.path = uri.path.sub(/search\z/, "items/#{id}")
+    end
+    private_class_method :set_item_path
+
+    def self.item_query(parameters)
       query = parameters.each_with_object({}) do |(key, value), result|
         name = key.to_s
         next unless ITEM_PARAMETERS.include?(name)
@@ -35,9 +50,9 @@ module OcrPilot
 
         result[name] = value.to_s
       end
-      uri.query = query.empty? ? nil : URI.encode_www_form(query)
-      uri
+      query.empty? ? nil : URI.encode_www_form(query)
     end
+    private_class_method :item_query
 
     def self.get(endpoint, parameters = {})
       request(uri(endpoint, parameters))
