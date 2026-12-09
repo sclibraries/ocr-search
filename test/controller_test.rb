@@ -349,6 +349,18 @@ class OcrSearchControllerTest < Minitest::Test
     end
   end
 
+  def test_item_page_rejects_searches_over_200_characters
+    api = FakeAPI.new
+
+    with_api(api) do
+      controller = OcrSearchController.new(item: 'demo-c', q: 'x' * 201)
+      controller.show
+
+      assert_equal 400, controller.rendered_status
+      assert_empty api.item_requests
+    end
+  end
+
   def test_invalid_missed_parameter_does_not_show_a_miss_notice
     api = synthetic_long_item_api
 
@@ -521,6 +533,32 @@ class OcrSearchControllerTest < Minitest::Test
     end
   end
 
+  def test_item_page_returns_not_found_when_the_item_api_does_not_find_the_item
+    api = FakeAPI.new(item: Response.new('404', '{}'))
+
+    with_api(api) do
+      controller = OcrSearchController.new(item: 'demo-c')
+      controller.show
+
+      assert_equal 404, controller.rendered_status
+      assert_nil controller.instance_variable_get(:@error)
+      assert_equal(['demo-c'], api.item_requests.map { |request| request.fetch(:id) })
+    end
+  end
+
+  def test_item_page_returns_not_found_when_the_requested_canvas_is_not_selected
+    item = { 'item_id' => 'demo-c', 'pages' => [], 'page_count' => 0 }
+    api = FakeAPI.new(item: Response.new('200', JSON.generate(item)))
+
+    with_api(api) do
+      controller = OcrSearchController.new(item: 'demo-c', canvas: 'https://example.org/canvas/missing')
+      controller.show
+
+      assert_equal 404, controller.rendered_status
+      assert_empty api.search_requests
+    end
+  end
+
   def test_index_checks_item_pattern_even_before_a_query_is_entered
     api = FakeAPI.new
 
@@ -533,6 +571,46 @@ class OcrSearchControllerTest < Minitest::Test
       assert_includes html, 'role="alert"'
       assert_includes html, 'Please choose valid filters'
       refute_includes html, '../private'
+    end
+  end
+
+  def test_index_rejects_invalid_pages_and_searches_over_200_characters
+    [{ page: '0' }, { page: '201' }, { q: 'x' * 201 }].each do |input|
+      api = FakeAPI.new
+
+      with_api(api) do
+        controller = OcrSearchController.new(input)
+        controller.index
+
+        assert_equal 'Please choose valid filters and enter a search of up to 200 characters.',
+                     controller.instance_variable_get(:@error)
+        assert_empty api.search_requests
+      end
+    end
+  end
+
+  def test_index_with_a_blank_query_does_not_request_search_results
+    api = FakeAPI.new
+
+    with_api(api) do
+      controller = OcrSearchController.new
+      controller.index
+
+      assert_empty api.search_requests
+      assert_nil controller.instance_variable_get(:@error)
+    end
+  end
+
+  def test_index_reports_unavailable_for_an_invalid_response_shape
+    payload = { 'filters' => {}, 'total_items' => 0, 'matching_pages' => 0, 'facets' => [], 'results' => [] }
+    api = FakeAPI.new(search: Response.new('200', JSON.generate(payload)))
+
+    with_api(api) do
+      controller = OcrSearchController.new(q: 'mascot')
+      controller.index
+
+      assert_equal 'Text search is temporarily unavailable. Please try again shortly.',
+                   controller.instance_variable_get(:@error)
     end
   end
 
